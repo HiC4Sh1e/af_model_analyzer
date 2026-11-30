@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A8 AF 快速建模分析器 —— SRAM 型硬件 · 显存容量 · Decode Attn/FFN 耗时</title>
+<style>
+:root{
+  --bg:#0f1420; --panel:#161d2e; --panel2:#1b2438; --border:#2a3650;
+  --text:#d7e0f0; --muted:#8296b3; --accent:#5b9dff; --accent2:#ffb454;
+  --ok:#3ecf8e; --bad:#ff6b6b; --chip:#22304d;
+}
+*{box-sizing:border-box; margin:0; padding:0;}
+body{background:var(--bg); color:var(--text); font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; padding:14px;}
+h1{font-size:17px; color:#fff; margin-bottom:2px;}
+h1 .sub{font-size:12px; color:var(--muted); font-weight:normal; margin-left:10px;}
+.layout{display:grid; grid-template-columns:410px 1fr; gap:12px; margin-top:10px;}
+@media(max-width:1100px){.layout{grid-template-columns:1fr;}}
+.panel{background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px;}
+.panel h2{font-size:13px; color:var(--accent); margin:10px 0 8px; border-left:3px solid var(--accent); padding-left:8px;}
+.panel h2:first-child{margin-top:0;}
+.grid2{display:grid; grid-template-columns:1fr 1fr; gap:6px;}
+.grid3{display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px;}
+.grid4{display:grid; grid-template-columns:repeat(4,1fr); gap:6px;}
+label{display:block; font-size:11px; color:var(--muted); margin-bottom:1px;}
+input,select{width:100%; background:var(--chip); border:1px solid var(--border); color:var(--text);
+  border-radius:5px; padding:4px 7px; font-size:12px;}
+input:focus,select:focus{outline:1px solid var(--accent);}
+.sec{margin-bottom:10px; padding-bottom:8px; border-bottom:1px dashed var(--border);}
+.sec:last-child{border-bottom:none;}
+button{background:var(--accent); color:#fff; border:none; border-radius:6px; padding:7px 14px;
+  font-size:13px; cursor:pointer; margin-right:6px;}
+button.gray{background:#3a4a6b;}
+button:hover{filter:brightness(1.15);}
+.kpis{display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px; margin-bottom:12px;}
+.kpi{background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:8px 10px;}
+.kpi .v{font-size:16px; color:#fff; font-weight:600;}
+.kpi .k{font-size:11px; color:var(--muted);}
+.kpi.warn .v{color:var(--accent2);}
+table{width:100%; border-collapse:collapse; font-size:12px; margin:6px 0;}
+th,td{padding:4px 8px; text-align:right; border-bottom:1px solid var(--border); white-space:nowrap;}
+th{color:var(--muted); font-weight:600;}
+td:first-child,th:first-child{text-align:left;}
+tr.total td{color:var(--accent2); font-weight:600; border-top:1px solid var(--border);}
+.ok{color:var(--ok);} .bad{color:var(--bad);}
+.note{font-size:11px; color:var(--muted); margin-top:4px; line-height:1.55;}
+.tag{display:inline-block; background:var(--chip); border-radius:4px; padding:1px 7px; font-size:11px; margin:2px 4px 2px 0; color:var(--accent2);}
+.mono{font-family:Consolas,monospace;}
+.split{display:grid; grid-template-columns:1fr 1fr; gap:12px;}
+@media(max-width:1400px){.split{grid-template-columns:1fr;}}
+.radio-row{display:flex; gap:14px; margin:4px 0 8px; font-size:13px; flex-wrap:wrap;}
+.radio-row label{display:flex; align-items:center; gap:4px; color:var(--text); font-size:12.5px; margin:0;}
+.seg{display:flex; background:var(--chip); border:1px solid var(--border); border-radius:8px; padding:3px; gap:3px; margin:2px 0 8px;}
+.seg label{flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:6px 4px; border-radius:6px;
+  cursor:pointer; font-size:12.5px; color:var(--muted); border:1px solid transparent; transition:all .15s; text-align:center;}
+.seg input{display:none;}
+.seg label:has(input:checked){background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600;}
+.seg label:hover:not(:has(input:checked)){color:var(--text);}
+.seg.small label{padding:4px 4px; font-size:12px;}
+.warnbox{background:#33261a; border:1px solid #7a5a2e; border-radius:8px; padding:8px 12px; font-size:12px; color:#ffd9a0; margin-top:8px; display:none;}
+svg text{font-family:"Microsoft YaHei",sans-serif;}
+</style>
+</head>
+<body>
+
+<h1>A8 AF 快速建模分析器<span class="sub">SRAM 型硬件（500MB/卡 · 40TB/s · 3538 FP16 TFLOPS · 220 VTFLOPS）· DeepSeek-V4.1-Ext-20T · 显存容量 + Decode Attn/FFN 耗时 · AF 分离模式</span></h1>
+<div class="note">公式口径移植自本仓库 <span class="mono">llm_memory_calculator.py / pd_latency_estimator.py</span>（V4 权重结构、CSA2 KV 存储、decode 计算/访存/通信/向量模型，逐项相加）。快速建模：不含 prefill、投机解码与 PD 配比搜索；推断/新增口径见 README 与页脚口径说明。</div>
+
+<div class="layout">
+<!-- ==================== 左侧配置 ==================== -->
+<div>
+<div class="panel">
+  <h2>① 模型（预置：V4.1 扩展 20T）</h2>
+  <div class="sec">
+    <div class="grid2">
+      <div><label>模型预设</label>
+        <select id="m_preset">
+          <option value="deepseek-v4.1-ultra-20t">DeepSeek-V4.1-Ultra-20T（默认）</option>
+          <option value="deepseek-v4.1-flash">DeepSeek-V4.1-Flash 552B（对照）</option>
+        </select></div>
+      <div><label>总层数 L</label><input id="m_L" type="number" value="61"></div>
+      <div><label>hidden d</label><input id="m_d" type="number" value="7168"></div>
+      <div><label>Q头数 Hq</label><input id="m_Hq" type="number" value="128"></div>
+      <div><label>head_dim (KV维度c)</label><input id="m_head_dim" type="number" value="512"></div>
+      <div><label>dc (q压缩维)</label><input id="m_dc" type="number" value="1536"></div>
+      <div><label>o_groups</label><input id="m_o_groups" type="number" value="16"></div>
+      <div><label>o_lora_rank</label><input id="m_o_lora" type="number" value="1024"></div>
+      <div><label>词表 v</label><input id="m_v" type="number" value="129280"></div>
+      <div><label>SWA窗口 n_win</label><input id="m_n_win" type="number" value="128"></div>
+      <div><label>indexer头数</label><input id="m_idx_heads" type="number" value="64"></div>
+      <div><label>indexer head_dim</label><input id="m_idx_dim" type="number" value="128"></div>
+      <div><label>index_topk</label><input id="m_idx_topk" type="number" value="512"></div>
+      <div><label>CED编码器层数</label><input id="m_ced_enc" type="number" value="30"></div>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="grid3">
+      <div><label>MoE专家数 n_exp</label><input id="m_n_exp" type="number" value="3712"></div>
+      <div><label>激活专家 k_exp</label><input id="m_k_exp" type="number" value="24"></div>
+      <div><label>共享专家 n_shared</label><input id="m_n_shared" type="number" value="1"></div>
+      <div><label>h_moe_inter</label><input id="m_moe_inter" type="number" value="4096"></div>
+      <div><label>dense FFN h_inter</label><input id="m_h_inter" type="number" value="0"></div>
+      <div><label>non_moe_layer</label><input id="m_non_moe" type="number" value="0"></div>
+    </div>
+    <div class="note" id="m_pattern_info"></div>
+  </div>
+
+  <h2>② 硬件（预置：A8）</h2>
+  <div class="sec">
+    <div class="grid2">
+      <div><label>硬件预设</label>
+        <select id="h_preset">
+          <option value="A8">A8（SRAM型 500MB/40TB/s，默认）</option>
+          <option value="A6-960-1">A6-960-1（对照，HBM 180GB）</option>
+          <option value="B200">B200（对照）</option>
+        </select></div>
+      <div><label>卡显存容量 (GB/卡)</label><input id="h_mem" type="number" value="0.5" step="0.1"></div>
+      <div><label>TFLOPS (FP16)</label><input id="h_tflops" type="number" value="3538"></div>
+      <div><label>VTFLOPS (向量)</label><input id="h_vtflops" type="number" value="220"></div>
+      <div><label>访存带宽 MBW (TB/s)</label><input id="h_mbw" type="number" value="40"></div>
+      <div><label>卡间带宽 BW (GB/s)</label><input id="h_bw" type="number" value="560"></div>
+      <div><label>RDMA带宽 (Gb/s)</label><input id="h_rdma" type="number" value="4480"></div>
+      <div><label>每机卡数</label><input id="h_cph" type="number" value="8"></div>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="grid3">
+      <div><label>D算力效率</label><input id="h_eff_tp" type="number" value="0.7" step="0.05"></div>
+      <div><label>D向量效率</label><input id="h_eff_vs" type="number" value="0.7" step="0.05"></div>
+      <div><label>D访存效率</label><input id="h_eff_mbw" type="number" value="0.7" step="0.05"></div>
+      <div><label>intra_BWeff</label><input id="h_eff_intra" type="number" value="0.9" step="0.05"></div>
+      <div><label>inter_BWeff</label><input id="h_eff_inter" type="number" value="0.9" step="0.05"></div>
+      <div><label>通信静态时延 (µs/跳)</label><input id="h_static" type="number" value="2"></div>
+      <div><label>向量静态时延 (µs/层)</label><input id="h_vstatic" type="number" value="98.98" step="1"></div>
+    </div>
+    <div class="note">"向量静态时延/层"为本地工具对 A 系的标定值(98.98µs)。若 A8 采用编译期静态调度（SRAM 型确定性架构，参考 LPU 调研：kernel 边界开销→0），可显著调低观察 TPOT 变化。</div>
+  </div>
+
+  <h2>③ 量化（默认 w4a4c4）</h2>
+  <div class="sec">
+    <div class="grid3">
+      <div><label>方案</label>
+        <select id="q_scheme">
+          <option value="w4a4c4">w4a4c4（默认）</option>
+          <option value="w8a8c8">w8a8c8</option>
+          <option value="w4a8c8">w4a8c8</option>
+          <option value="w4a4c8">w4a4c8</option>
+          <option value="none">none（模型原生精度）</option>
+        </select></div>
+      <div><label>权重 byte (att)</label><input id="q_w" type="number" value="0.5" step="0.5"></div>
+      <div><label>激活 byte</label><input id="q_a" type="number" value="0.5" step="0.5"></div>
+      <div><label>KV byte (c4)</label><input id="q_c" type="number" value="0.5" step="0.5"></div>
+      <div><label>Expert byte</label><input id="q_e" type="number" value="0.5" step="0.5"></div>
+      <div><label>通信 byte</label><input id="q_comm" type="number" value="1" step="0.5"></div>
+    </div>
+    <div class="note">计算倍数 = 2/byte（w4→4×FP16 算力，工具口径）。"none"保留模型原生精度（V4.1：att FP8 / expert FP4 / 主KV FP4 / SWA KV FP8）。</div>
+  </div>
+
+  <h2>④ 负载与部署</h2>
+  <div class="sec">
+    <div class="grid3">
+      <div><label>输入长度 (token)</label><input id="ld_in" type="number" value="131072"></div>
+      <div><label>输出长度 (token)</label><input id="ld_out" type="number" value="512"></div>
+      <div><label>batch（实例并发）</label><input id="ld_b" type="number" value="64"></div>
+    </div>
+    <div class="note">总序列长度（=<b>输入+输出</b>，KV 容量与末步 KV 读取的统一口径）= <b id="ld_total">131584</b> tokens——KV 在 decode 过程中持续增长，容量规划必须按峰值（输入+输出）而非仅输入计（工具口径 req_total_tokens = input_len + output_len）。</div>
+  </div>
+  <div class="sec">
+    <div class="seg" id="seg_mode">
+      <label><input type="radio" name="mode" value="afd" checked><span>Ⓐ AF 分离模式（A池=Attn+KV ∥ F池=MoE/FFN）</span></label>
+      <label><input type="radio" name="mode" value="int"><span>Ⓑ 整体模式（对照）</span></label>
+    </div>
+    <div id="deploy_afd">
+      <div class="grid3">
+        <div><label>A池 TP_A</label><input id="af_tp_a" type="number" value="8"></div>
+        <div><label>A池 PP_A</label><input id="af_pp_a" type="number" value="61"></div>
+        <div><label>DP实例数</label><input id="af_dp" type="number" value="1"></div>
+        <div><label>F池 EP_F</label><input id="af_ep_f" type="number" value="384"></div>
+        <div><label>F池 PP_F</label><input id="af_pp_f" type="number" value="61"></div>
+        <div><label>F池 ES</label><input id="af_es" type="number" value="1"></div>
+        <div><label>AF链路带宽 (GB/s)</label><input id="af_link_bw" type="number" value="560"></div>
+        <div><label>AF链路效率</label><input id="af_link_eff" type="number" value="0.9" step="0.05"></div>
+        <div><label>激活缓冲系数</label><input id="af_buf" type="number" value="8"></div>
+      </div>
+      <div class="note">A池：attention权重 + embedding + KV Cache（MQA 不被 TP 切，仅 ÷PP_A）；F池：路由/共享专家 + router（与上下文长度/并发无关）。每层每 token 经链路双向交换激活（A→F、F→A）。</div>
+      <div style="margin-top:8px">
+        <div class="seg small" id="seg_kvoff">
+          <label><input type="radio" name="kvoff" value="full"><span>① KV 全驻 SRAM</span></label>
+          <label><input type="radio" name="kvoff" value="sparse" checked><span>② 稀疏 KV offload（默认，docs 口径）</span></label>
+        </div>
+        <div class="grid3" id="kvoff_params" style="display:grid">
+          <div><label>Buffer tokens/层</label><input id="sp_buf" type="number" value="10240"></div>
+          <div><label>重载比例</label><input id="sp_ratio" type="number" value="0.1" step="0.05"></div>
+          <div><label>重载带宽 (GB/s)</label><input id="sp_bw" type="number" value="100"></div>
+          <div><label>带宽效率</label><input id="sp_eff" type="number" value="0.6" step="0.1"></div>
+          <div><label>固定开销 (µs/层)</label><input id="sp_fixed" type="number" value="30"></div>
+          <div><label>掩盖率 (0~1)</label><input id="sp_mask" type="number" value="0.5" step="0.25"></div>
+        </div>
+        <div class="note" id="kvoff_note" style="display:block">口径（移植自工具 sparse 模式与 docs 报告）：SRAM 仅驻 <b>min(seq, buffer) 的压缩 KV</b>（全量 KV 下沉 DDR 不占 SRAM）；每步额外耗时 = fixed×L + B×[ratio×KV(buffer)]/(带宽×效率)×(1−掩盖率)；掩盖率=1.0 即工具默认"完全被计算掩盖"。</div>
+      </div>
+    </div>
+    <div id="deploy_int" style="display:none">
+      <div class="grid4">
+        <div><label>TP</label><input id="i_tp" type="number" value="8"></div>
+        <div><label>PP</label><input id="i_pp" type="number" value="61"></div>
+        <div><label>EP</label><input id="i_ep" type="number" value="384"></div>
+        <div><label>ES</label><input id="i_es" type="number" value="1"></div>
+      </div>
+      <div class="note">每卡占用公式与本地工具一致（attention÷(TP×PP)，专家÷(PP×ES×EP)）；实例卡数按 TP×PP×ES×EP 正交网格计（attention 在 EP/ES 维复制驻留——对照口径，详见 README）。</div>
+    </div>
+  </div>
+  <div class="sec">
+    <button id="btn_calc">计 算</button>
+    <button class="gray" id="btn_suggest">建议配置（满足容量的切分）</button>
+    <button class="gray" id="btn_reset">重置</button>
+  </div>
+</div>
+</div>
+
+<!-- ==================== 右侧结果 ==================== -->
+<div>
+<div class="panel" id="results">
+  <h2>计算结果</h2>
+  <div class="kpis" id="kpis"></div>
+  <div class="split">
+    <div>
+      <h2 style="color:var(--accent2)">显存容量分析（每卡）</h2>
+      <div id="cap_table"></div>
+      <div class="note" id="cap_note"></div>
+    </div>
+    <div>
+      <h2 style="color:var(--accent2)">Decode 每步耗时分解（TPOT 构成）</h2>
+      <div id="lat_table"></div>
+      <div id="lat_chart"></div>
+      <div class="bar-legend">颜色: <span style="color:#5b9dff">■</span>计算 <span style="color:#3ecf8e">■</span>访存 <span style="color:#ffb454">■</span>通信/链路 <span style="color:#b48cff">■</span>向量（悬停查看明细）</div>
+    </div>
+  </div>
+  <h2>分析与警告</h2>
+  <div class="warnbox" id="warnbox"></div>
+  <div class="note" id="analysis"></div>
+  <h2 style="margin-top:10px">口径说明</h2>
+  <div class="note" id="caliber"></div>
+</div>
+</div>
+</div>
+
+<!-- ================================================================
+     核心计算引擎（纯函数，verify.js 可提取验证）
+     公式移植自 llm_memory_calculator.py / pd_latency_estimator.py
+================================================================ -->
+<script id="core-model">
+"use strict";
+const PRESET_MODELS = {
+  "deepseek-v4.1-ultra-20t": {
+    description: "DeepSeek-V4.1-Ultra-20T：以 V4.1-Flash 架构（CED+CSA2+FP4主KV）为基，按 V4-Ultra 方式扩展（d/L/dc/Hq 取 Ultra 档 7168/61/1536/128，n_exp=3712、k_exp=24、h_moe_inter=4096）",
+    L:61, d:7168, Hq:128, Hkv:1, v:129280,
+    h_moe_inter:4096, h_inter:0, n_exp:3712, k_exp:24, n_shared_exp:1, non_moe_layer:0,
+    head_dim:512, dc:1536, o_groups:16, o_lora_rank:1024, n_win:128,
+    index_n_heads:64, index_head_dim:128, index_topk:512, n_hash_layers:3,
+    ced_encoder_layers:30,
+    weight_byte_size:1, expert_weight_byte_size:0.5,
+    main_kv_byte_size:0.5, swa_kv_byte_size:1.0,
+  },
+  "deepseek-v4.1-flash": {
+    description: "DeepSeek-V4.1-Flash 552B（CED+CSA2+MoE 对照）",
+    L:40, d:5120, Hq:64, Hkv:1, v:129280,
+    h_moe_inter:2304, h_inter:0, n_exp:384, k_exp:6, n_shared_exp:1, non_moe_layer:0,
+    head_dim:512, dc:1280, o_groups:8, o_lora_rank:1024, n_win:128,
+    index_n_heads:32, index_head_dim:128, index_topk:512, n_hash_layers:3,
+    ced_encoder_layers:20,
+    weight_byte_size:1, expert_weight_byte_size:0.5,
+    main_kv_byte_size:0.5, swa_kv_byte_size:1.0,
+  },
+};
+const PRESET_MACHINES = {
+  "A8": { description:"A8 SRAM型: 500MB/卡, 40TB/s, 3538 FP16 TFLOPS, 220 VTFLOPS, BW 560GB/s, RDMA 4480Gb/s, D2H/H2D 100GB/s, 其余参考A6-960",
+    mem_capacity_gb:0.5, cards_per_host:8, intra_link_type:"HCCS",
+    D2H_H2D:{BW_GB:100, BWeff:0.5},
+    TFLOPS:3538, VTFLOPS:220, MBW_TB:40, BW_GB:560, BW_RDMA_Gb:4480, PCIE_BW_TB:0.032,
+    inter_static:2, intra_static:2,
+    P:{TFLOPSeff:0.9, VSeff:0.5, MBW_TBeff:0.66, inter_BWeff:0.55, intra_BWeff:0.55, PCIE_BWeff:0.5},
+    D:{TFLOPSeff:0.7, VSeff:0.7, MBW_TBeff:0.7, inter_BWeff:0.9, intra_BWeff:0.9, PCIE_BWeff:0.9} },
+  "A6-960-1": { description:"A6 Ascend 960 180GB 8卡（对照）",
+    mem_capacity_gb:180, cards_per_host:8, intra_link_type:"HCCS",
+    D2H_H2D:{BW_GB:50, BWeff:0.5},
+    TFLOPS:1002, VTFLOPS:58.9, MBW_TB:7.5, BW_GB:600, BW_RDMA_Gb:4800, PCIE_BW_TB:0.032,
+    inter_static:2, intra_static:2,
+    P:{TFLOPSeff:0.9, VSeff:0.5, MBW_TBeff:0.66, inter_BWeff:0.55, intra_BWeff:0.55, PCIE_BWeff:0.5},
+    D:{TFLOPSeff:0.7, VSeff:0.7, MBW_TBeff:0.7, inter_BWeff:0.9, intra_BWeff:0.9, PCIE_BWeff:0.9} },
+  "B200": { description:"NVIDIA B200 192GB 8卡（对照）",
+    mem_capacity_gb:192, cards_per_host:8, intra_link_type:"NVLink",
+    D2H_H2D:{BW_GB:1800, BWeff:0.5},
+    TFLOPS:2500, VTFLOPS:34, MBW_TB:8.0, BW_GB:1800, BW_RDMA_Gb:2048, PCIE_BW_TB:4.0,
+    inter_static:2, intra_static:2,
+    P:{TFLOPSeff:0.9, VSeff:0.5, MBW_TBeff:0.6, inter_BWeff:0.5, intra_BWeff:0.5, PCIE_BWeff:0.5},
+    D:{TFLOPSeff:0.5, VSeff:0.5, MBW_TBeff:0.6, inter_BWeff:0.5, intra_BWeff:0.5, PCIE_BWeff:0.5} },
+};
+const QUANT_SCHEMES = {
+  "w4a4c4":{weight:0.5, act:0.5, kv:0.5, expert:0.5},
+  "w8a8c8":{weight:1, act:1, kv:1, expert:1},
+  "w4a8c8":{weight:0.5, act:1, kv:1, expert:0.5},
+  "w4a4c8":{weight:0.5, act:0.5, kv:1, expert:0.5},
+  "none":{skip:true},
+};
+
+// ---------- CSA2 逐层模式（移植 v4.1-flash 40层模式，按 enc 比例外推） ----------
+function csa2Pattern(L, encLayers){
+  const modes=[], ratios=[];
+  const enc = Math.max(0, Math.min(encLayers, L-1));
+  modes.push("swa","swa"); ratios.push(0,0);
+  let e = 2;
+  while(e < enc){
+    const room = enc - e;
+    if(room >= 6){ modes.push("full","reuse","reuse","reuse","reuse","reuse"); ratios.push(2,2,2,2,2,2); e += 6; }
+    else if(room >= 4){ modes.push("full","reuse","reuse","reuse"); ratios.push(2,2,2,2); e += 4; }
+    else { for(let i=0;i<room;i++){ modes.push("reuse"); ratios.push(2); } e += room; }
+  }
+  let remain = L - modes.length;
+  if(remain > 0){ modes.push("full"); ratios.push(1); remain--; }
+  while(remain > 3){ modes.push("reindex","reuse","reuse","reuse"); ratios.push(1,1,1,1); remain -= 4; }
+  while(remain > 0){ modes.push("reuse"); ratios.push(1); remain--; }
+  while(modes.length > L){ modes.pop(); ratios.pop(); }
+  return {modes, ratios};
+}
+
+// ---------- V4 权重元素数（移植 calc_v4_weight_mem_gb） ----------
+function v4AttWeightElemsPerLayer(m){
+  const d=m.d, dc=m.dc, hd=m.head_dim, Hq=m.Hq, g=m.o_groups, olr=m.o_lora_rank;
+  const inh=m.index_n_heads||0, ihd=m.index_head_dim||0;
+  const w_dq = d*dc;
+  const w_uq = dc*hd*Hq;
+  const w_kv = d*hd;
+  const w_z  = d*hd;
+  const w_indexer = (inh>0&&ihd>0) ? (dc*ihd*inh + d*inh) : 0;
+  const w_out = hd*Math.floor(Hq/g)*olr*g + olr*g*d;
+  const nhc=4;
+  const w_mhc = nhc*d*nhc + nhc*d*nhc*nhc + nhc*d*nhc + (nhc+nhc*nhc+nhc);
+  return {w_dq,w_uq,w_kv,w_z,w_indexer,w_out,w_mhc,total:w_dq+w_uq+w_kv+w_z+w_indexer+w_out+w_mhc};
+}
+
+// ---------- 权重字节分解（总量，切分前） ----------
+function weightBytes(m, q){
+  const a = v4AttWeightElemsPerLayer(m);
+  const attElems = a.total * m.L;
+  const routedElems = 3*m.d*m.h_moe_inter*m.n_exp * m.L;
+  const sharedElems = 3*m.d*m.h_moe_inter*m.n_shared_exp * m.L;
+  const routerElems = m.d*m.n_exp * m.L;
+  const embedElems = m.v*m.d;
+  return {
+    att: attElems*q.att_bs, routed: routedElems*q.exp_bs, shared: sharedElems*q.exp_bs,
+    router: routerElems*q.att_bs, embed: embedElems*q.att_bs,
+    total: attElems*q.att_bs + (routedElems+sharedElems)*q.exp_bs + routerElems*q.att_bs + embedElems*q.att_bs,
+    paramsTotal: attElems + routedElems + sharedElems + routerElems + embedElems,
+    wA: attElems*q.att_bs + embedElems*q.att_bs,     // A池权重(attention+embedding)
+    wF: (routedElems+sharedElems)*q.exp_bs + routerElems*q.att_bs, // F池权重(专家+router)
+  };
+}
+
+// ---------- CSA2 KV 存储（移植 calc_v4_kvcache_per_req_per_card_gb，不切分口径） ----------
+function kvPerReq(m, q, seq){
+  const pat = csa2Pattern(m.L, m.ced_encoder_layers);
+  let main=0, swa=0, idx=0;
+  for(let i=0;i<m.L;i++){
+    const cr = pat.ratios[i], mode = pat.modes[i];
+    if(cr===0 || mode==="swa"){ swa += m.n_win*m.head_dim; }
+    else if(mode==="full"){
+      const entries = Math.ceil(seq/cr);
+      main += entries*m.head_dim;
+      if((m.index_head_dim||0)>0 && cr<=4) idx += entries*m.index_head_dim;
+      swa += m.n_win*m.head_dim;
+    } else { swa += m.n_win*m.head_dim; } // reuse/reindex 仅存SWA
+  }
+  return { mainBytes: main*q.main_kv_bs, swaBytes: swa*q.swa_kv_bs, idxBytes: idx*q.main_kv_bs,
+           totalBytes: main*q.main_kv_bs + swa*q.swa_kv_bs + idx*q.main_kv_bs };
+}
+
+// ---------- Decode 计算量（移植 calc_v4_decode_compute_flops / calc_ffn_compute_flops） ----------
+function v4DecodeAttFlops(m, B, S, tp, dp){
+  const tokens = B/dp;
+  const tpc = tp;
+  const w_dq = 2*tokens*m.d*m.dc;
+  const w_uq = 2*tokens*m.dc*(m.head_dim*m.Hq/tpc);
+  const w_kv = 2*tokens*m.d*m.head_dim;
+  const w_z  = 2*tokens*m.d*m.head_dim;
+  const w_out = 2*tokens*(m.head_dim*Math.floor(m.Hq/m.o_groups))*m.o_lora_rank*m.o_groups/tpc
+              + 2*tokens*m.o_lora_rank*m.o_groups*m.d/tpc;
+  const projPerLayer = w_dq+w_uq+w_kv+w_z+w_out;
+  const pat = csa2Pattern(m.L, m.ced_encoder_layers);
+  let indexerFlops=0, indexerLayers=0, paFlops=0;
+  if((m.index_n_heads||0)>0 && (m.index_head_dim||0)>0){
+    indexerFlops = 2*(tokens*m.dc*m.index_head_dim*m.index_n_heads/tpc + tokens*m.d*m.index_n_heads);
+  }
+  for(let i=0;i<m.L;i++){
+    const cr=pat.ratios[i], mode=pat.modes[i];
+    if(mode==="full"||mode==="reindex") indexerLayers++;
+    let ckl;
+    if(cr>0){ ckl = Math.ceil(S/cr) + m.n_win; } else { ckl = m.n_win; }
+    if((m.index_n_heads||0)>0 && (m.index_topk||0)>0 && ckl>m.index_topk) ckl = m.index_topk;
+    paFlops += 4*tokens*(m.Hq/tpc)*ckl*m.head_dim;
+  }
+  return { projFlops: projPerLayer*m.L, indexerFlops: indexerFlops*indexerLayers, paFlops,
+           total: projPerLayer*m.L + indexerFlops*indexerLayers + paFlops };
+}
+function ffnComputeFlops(m, B, dp, ep){
+  const tokens = B/dp;
+  const moeLayerNum = m.L - m.non_moe_layer;
+  const router = 2*(tokens/ep)*m.d*m.n_exp * moeLayerNum;
+  const expert = 6*(tokens*m.k_exp/ep)*m.d*m.h_moe_inter * moeLayerNum;
+  const shared = 6*tokens*m.d*m.h_moe_inter*m.n_shared_exp * moeLayerNum; // 新增口径(原工具未计, README注明)
+  return {router, expert, shared};
+}
+
+// ---------- Decode 访存量（移植 calc_v4_decode_fetch_bytes / calc_ffn_fetch_bytes） ----------
+function v4DecodeAttFetch(m, B, S, tp, dp){
+  const tokens = B/dp, tpc = tp;
+  const w_dq = tokens*m.d/dp + m.d*m.dc + tokens*m.dc/dp;
+  const w_uq = tokens*m.dc/dp + m.dc*m.head_dim*m.Hq/tpc + tokens*m.head_dim*m.Hq/dp/tpc;
+  const w_kv = tokens*m.d/dp + m.d*m.head_dim + tokens*m.head_dim/dp;
+  const w_z  = w_kv;
+  let w_indexer=0;
+  if((m.index_n_heads||0)>0 && (m.index_head_dim||0)>0){
+    w_indexer = tokens*m.dc/dp/tpc + m.dc*m.index_head_dim*m.index_n_heads/tpc
+              + tokens*m.index_head_dim*m.index_n_heads/dp/tpc + tokens*m.d/dp + m.d*m.index_n_heads + tokens*m.index_n_heads/dp;
+  }
+  const pa_fetch = B*m.head_dim/dp;
+  const w_out = tokens*m.head_dim*m.Hq/dp/tpc + m.head_dim*Math.floor(m.Hq/m.o_groups)*m.o_lora_rank*m.o_groups/tpc
+              + tokens*m.o_lora_rank*m.o_groups/dp/tpc + m.o_lora_rank*m.o_groups*m.d/tpc + tokens*m.d/dp;
+  const attElems = (w_dq+w_uq+w_kv+w_z+w_indexer+pa_fetch+w_out) * m.L;
+  const pat = csa2Pattern(m.L, m.ced_encoder_layers);
+  let mainElems=0, swaElems=0;
+  for(let i=0;i<m.L;i++){
+    const cr=pat.ratios[i], mode=pat.modes[i];
+    swaElems += B*m.n_win*m.head_dim/dp;
+    if(cr>0 && mode==="full"){
+      let entries = Math.ceil(S/cr);
+      if((m.index_n_heads||0)>0 && (m.index_topk||0)>0 && entries+m.n_win>m.index_topk)
+        entries = Math.max(m.index_topk-m.n_win, 0);
+      mainElems += B*entries*m.head_dim/dp;
+      if((m.index_head_dim||0)>0 && cr<=4) mainElems += B*entries*m.index_head_dim/dp;
+    }
+  }
+  return {attElems, mainElems, swaElems};
+}
+function ffnFetchElems(m, B, dp, ep, es){
+  const tokens = B/dp;
+  const moeLayerNum = m.L - m.non_moe_layer;
+  const nExpPerRank = Math.ceil(m.n_exp/ep) + m.n_shared_exp;
+  const router_w = m.d*Math.ceil(m.n_exp/ep);
+  const gate = nExpPerRank*m.d*m.h_moe_inter/es;
+  const up = gate, down = nExpPerRank*m.h_moe_inter*m.d/es;
+  const g_act = tokens*m.d + tokens*m.k_exp*m.h_moe_inter;
+  const u_act = tokens*m.d + tokens*m.k_exp*m.h_moe_inter;
+  const d_act = tokens*m.k_exp*m.h_moe_inter + tokens*m.k_exp*m.d;
+  const perLayer = router_w + gate + up + down + g_act + u_act + d_act;
+  return {perLayer, total: perLayer*moeLayerNum, nExpPerRank};
+}
+
+// ---------- 通信（简化口径: 环形带宽项 + 树形静态跳数, README注明） ----------
+function effBWforN(n, hw){
+  if(n<=1) return 0;
+  if(n<=hw.cards_per_host) return hw.BW_GB*1e9*hw.intra_BWeff;
+  return Math.min(hw.BW_GB*1e9*hw.intra_BWeff, hw.BW_RDMA_Gb/8*1e9*hw.inter_BWeff);
+}
+function commAllreduceUs(dataB, n, hw, staticUs){
+  if(n<=1) return 0;
+  return dataB*2*(n-1)/n/effBWforN(n,hw)*1e6 + staticUs*Math.ceil(Math.log2(n));
+}
+function commAll2allUs(dataB, n, hw, staticUs){
+  if(n<=1) return 0;
+  return dataB*(n-1)/n/effBWforN(n,hw)*1e6 + staticUs*Math.ceil(Math.log2(n));
+}
+function commSendrecvUs(dataB, hw, staticUs){
+  const bw = Math.min(hw.BW_GB*1e9*hw.intra_BWeff, hw.BW_RDMA_Gb/8*1e9*hw.inter_BWeff);
+  return dataB/bw*1e6 + staticUs;
+}
+
+// ---------- 向量算子（移植 GQA 分支 + 可调静态时延） ----------
+function vectorLatUs(m, q, hw, B, dp, vstatic){
+  const t = B/dp;
+  const norm_f = t*m.d*3*2, norm_c = t*m.d*2;
+  const rope_f = t*m.d*4, rope_c = t*m.d;
+  const topk_f = t*m.k_exp*3, topk_c = t*m.k_exp;
+  const sw_f = t*m.h_moe_inter*2, sw_c = t*m.h_moe_inter;
+  const fetch = q.att_bs*m.L*(norm_f+rope_f+topk_f+sw_f)/(hw.MBW_TB*1e12*hw.VSeff);
+  const comp  = m.L*(norm_c+rope_c+topk_c+sw_c)/(hw.VTFLOPS*1e12*hw.VSeff);
+  const stat  = vstatic*m.L;
+  return {fetchUs:fetch*1e6, computeUs:comp*1e6, staticUs:stat, total:fetch*1e6+comp*1e6+stat};
+}
+
+// ---------- 汇总计算 ----------
+function computeAll(m, q, hw, load, deploy){
+  const S = load.in + load.out;   // 总序列长度(末步/峰值口径, 工具口径 req_total_tokens=input+output; KV容量与末步读取均按此计)
+  const B = load.b;
+  const w = weightBytes(m,q);
+  const kv = kvPerReq(m,q,S);
+  const cf = 2/q.att_bs, ecf = 2/q.exp_bs;
+  const TF = hw.TFLOPS*1e12*hw.TFLOPSeff;
+  const MBW = hw.MBW_TB*1e12*hw.MBW_TBeff;
+  const actBuf = B*m.d*q.act_bs*(deploy.bufMult||8);
+  const vstatic = (hw.vstatic!==undefined)?hw.vstatic:98.98;
+  const res = {S, B, w, kv, mode:deploy.mode, warnings:[]};
+
+  if(deploy.mode==="int"){
+    const {tp,pp,ep,es} = deploy;
+    const epc = Math.min(ep, m.n_exp);
+    const N = tp*pp*Math.max(es,1)*epc;
+    const attPer = w.att/(tp*pp);
+    const routedPer = w.routed/(pp*es*epc);
+    const sharedPer = w.shared/(pp*es);
+    const routerPer = w.router/(pp*epc);
+    const embedPer = w.embed/(tp*pp);
+    const kvPer = kv.totalBytes*B/pp;
+    const used = attPer+routedPer+sharedPer+routerPer+embedPer+kvPer+actBuf;
+    res.cap = {N, attPer, routedPer, sharedPer, routerPer, embedPer, kvPer, actBuf, used,
+               cap: hw.mem_capacity_gb*1e9, minCards: Math.ceil(w.total/(hw.mem_capacity_gb*1e9*0.9))};
+    const aF = v4DecodeAttFlops(m,B,S,tp,1);
+    const fF = ffnComputeFlops(m,B,1,epc);
+    const f = v4DecodeAttFetch(m,B,S,tp,1);
+    const ff = ffnFetchElems(m,B,1,epc,es);
+    const attW = q.att_bs*f.attElems/pp;
+    const kvB = (q.main_kv_bs*f.mainElems + q.swa_kv_bs*f.swaElems)/pp;
+    const ffnB = q.exp_bs*ff.total/es/pp;
+    const commB = B*m.d*q.comm_bs;
+    const commUs = m.L*commAllreduceUs(commB,tp,hw,hw.static)
+                 + (epc>1? m.L*commAll2allUs(B*m.d*m.k_exp/epc*q.comm_bs,epc,hw,hw.static):0)
+                 + (es>1? m.L*commAllreduceUs(commB,es,hw,hw.static):0)
+                 + (pp>1? (pp-1)*commSendrecvUs(commB,hw,hw.static):0);
+    const vec = vectorLatUs(m,q,hw,B,1,vstatic);
+    const t = {
+      attCompute: aF.total/pp/(TF*cf)*1e6,
+      routerCompute: fF.router/pp/(TF*cf)*1e6,
+      expertCompute: fF.expert/pp/(TF*ecf)*1e6,
+      sharedCompute: fF.shared/pp/(TF*ecf)*1e6,
+      attWfetch: attW/MBW*1e6,
+      kvFetch: kvB/MBW*1e6,
+      ffnWfetch: ffnB/MBW*1e6,
+      comm: commUs, vec: vec.total,
+      attTotal: (aF.total/pp/(TF*cf)*1e6) + attW/MBW*1e6 + kvB/MBW*1e6,
+      ffnTotal: (fF.router+fF.expert+fF.shared)/pp/(TF*1e12*0)*(0)||0,
+    };
+    t.attTotal = t.attCompute + t.attWfetch + t.kvFetch;
+    t.ffnTotal = t.routerCompute + t.expertCompute + t.sharedCompute + t.ffnWfetch;
+    t.total = t.attCompute+t.routerCompute+t.expertCompute+t.sharedCompute+t.attWfetch+t.kvFetch+t.ffnWfetch+t.comm+t.vec;
+    res.lat = t; res.fetchBytes = {attW, kv:kvB, ffnW:ffnB};
+    res.effective = {S:S, B:B, S_cfg:S, B_cfg:B, clamped:false, notes:[], constraint:""};
+  } else {
+    const {tp_a,pp_a,ep_f,pp_f,es,dp,linkBW,linkEff} = deploy;
+    const epc = Math.min(ep_f, m.n_exp);
+    const N_A = tp_a*pp_a, N_F = pp_f*Math.max(es,1)*epc;
+    const attPerA = w.att/(tp_a*pp_a);
+    const embedPerA = w.embed/(tp_a*pp_a);
+    const routerPer = w.router/(pp_f*epc);
+    // ---- F池静态: 每卡专家数 + 激活空间并行 token 容量 ----
+    const routedPerF = w.routed/(pp_f*es*epc);
+    const sharedPerF = w.shared/(pp_f*es);
+    const layersPerCard = Math.ceil(m.L/pp_f);
+    const routedExpPerCard = Math.ceil(m.n_exp/epc)*layersPerCard;
+    const sharedExpPerCard = m.n_shared_exp*layersPerCard;
+    const actBytesPerToken = 2*m.k_exp*m.h_moe_inter*q.act_bs + 2*m.d*q.act_bs; // SwiGLU中间(k×D×2)+输入输出(d×2)
+    const staticF = routedPerF+sharedPerF+routerPer;
+    const capB0 = hw.mem_capacity_gb*1e9;
+    const maxTokensPerCard = Math.max(0, Math.floor((capB0*0.95 - staticF)/actBytesPerToken));
+    // ---- A池 KV 模式 ----
+    const kvoff = deploy.kvoff||"full";
+    const sp = deploy.sp||{};
+    const spBuf = Math.max(1, sp.buf||10240);
+    const actBytesA = m.d*q.act_bs*(deploy.bufMult||8);
+    // ---- 显存约束钳制: 配置 seq/B 超约束 → 按最大约束计算, 记录实际使用值 ----
+    let S_eff = S, B_eff = B, bindConstraint = "";
+    const clampNotes = [];
+    for(let iter=0; iter<2; iter++){   // 两遍迭代(A侧激活缓冲随B_eff微调, 收敛极快)
+      const kreq = kvoff==="sparse" ? kvPerReq(m,q,Math.min(S_eff,spBuf)).totalBytes : kvPerReq(m,q,S_eff).totalBytes;
+      let mB = Math.floor((capB0*0.95 - attPerA - embedPerA - B_eff*actBytesA)/Math.max(kreq/pp_a,1e-9));
+      if(kvoff!=="sparse" && mB < 1){
+        // 全驻且单请求都放不下 → 收缩序列长度(二分)
+        let lo=1, hi=S_eff, best=0;
+        while(lo<=hi){ const mid=Math.floor((lo+hi)/2);
+          if(attPerA+embedPerA+actBytesA + kvPerReq(m,q,mid).totalBytes/pp_a <= capB0*0.95){ best=mid; lo=mid+1; } else hi=mid-1; }
+        S_eff = best; B_eff = best>0 ? 1 : 0;
+        continue;
+      }
+      mB = Math.max(mB, 0);
+      if(B_eff > mB){ B_eff = mB; bindConstraint = "A池KV容量"; }
+      if(B_eff > maxTokensPerCard){ B_eff = maxTokensPerCard; bindConstraint = "F池激活空间"; }
+    }
+    if(B_eff < B) clampNotes.push(`batch: ${fmtN(B)} → <b>${fmtN(Math.max(B_eff,0))}</b>（${bindConstraint}约束）`);
+    if(S_eff < S) clampNotes.push(`序列长度: ${fmtN(S)} → <b>${fmtN(Math.max(S_eff,0))}</b>（A池KV容量·全驻单请求约束）`);
+    const Bs = Math.max(1, B_eff), Sq = Math.max(1, S_eff);
+    res.S = Sq; res.B = Bs;
+    res.effective = {S:Sq, B:Bs, S_cfg:S, B_cfg:B, clamped:(Bs!==B)||(Sq!==S), notes:clampNotes, constraint:bindConstraint};
+    if(res.effective.clamped) res.warnings.push("配置超出显存约束，已按实际值计算："+clampNotes.map(x=>x.replace(/<\/?b>/g,"")).join("；"));
+    // ---- KV 驻留(按实际 seq/batch) ----
+    const kvFullPerReq = kvPerReq(m,q,Sq).totalBytes;
+    const kvResidentPerReq = kvoff==="sparse" ? kvPerReq(m,q,Math.min(Sq,spBuf)).totalBytes : kvFullPerReq;
+    const kvPerA = kvResidentPerReq*Bs/pp_a;
+    const actPerA = Bs*actBytesA;
+    const usedA = attPerA+embedPerA+kvPerA+actPerA;
+    const actPerF = Bs*actBytesPerToken;
+    const usedF = staticF+actPerF;
+    // ---- 全驻可容纳序列长度(单卡KV) / 两种模式最大batch (供容量分析显示) ----
+    const freeKV = capB0*0.95 - attPerA - embedPerA - actPerA;
+    let maxSeqFull = 0;
+    { let lo=1, hi=1<<30;
+      while(lo<=hi){ const mid=Math.floor((lo+hi)/2);
+        if(Bs*kvPerReq(m,q,mid).totalBytes/pp_a <= freeKV){ maxSeqFull=mid; lo=mid+1; } else hi=mid-1; } }
+    const maxBFull = Math.max(0, Math.floor(freeKV/Math.max(kvFullPerReq/pp_a,1e-9)));
+    const maxBSparse = Math.max(0, Math.floor(freeKV/Math.max(kvPerReq(m,q,Math.min(Sq,spBuf)).totalBytes/pp_a,1e-9)));
+    // ---- 稀疏重载时延 (工具口径: fixed×L + B×ratio×KV(buffer)/(bw×eff)×(1-mask)) ----
+    let kvReloadUs = 0, kvReloadRawUs = 0, kvReloadBytes = 0;
+    if(kvoff==="sparse"){
+      kvReloadBytes = (sp.ratio!==undefined?sp.ratio:0.1)*kvPerReq(m,q,spBuf).totalBytes;
+      const rwBw = (sp.bw||100)*1e9*(sp.eff!==undefined?sp.eff:0.6);
+      kvReloadRawUs = (Bs/Math.max(dp,1))*kvReloadBytes/rwBw*1e6;
+      kvReloadUs = (sp.fixed!==undefined?sp.fixed:30)*m.L + kvReloadRawUs*(1-(sp.mask!==undefined?sp.mask:1.0));
+    }
+    res.sparse = kvoff==="sparse" ? {
+      mode:"sparse", kvFullPerReq, kvResidentPerReq, density:kvFullPerReq/Math.max(kvResidentPerReq,1),
+      ddrTotal: kvFullPerReq*Bs, bufferTokens: Math.min(Sq,spBuf), kvReloadUs, kvReloadRawUs, kvReloadBytes,
+    } : {mode:"full", kvFullPerReq, kvResidentPerReq:kvFullPerReq, density:1, kvReloadUs:0};
+    res.cap = {N_A, N_F, attPerA, embedPerA, kvPerA, actPerA, usedA, wA:w.wA, wF:w.wF,
+               routedPerF, sharedPerF, routerPer, actPerF, usedF, staticF,
+               layersPerCard, routedExpPerCard, sharedExpPerCard, actBytesPerToken,
+               maxTokensPerCard, maxTokensTotal: maxTokensPerCard*N_F,
+               maxSeqFull, maxBFull, maxBSparse,
+               cap: capB0,
+               minA: Math.ceil((w.wA + kvResidentPerReq*Bs)/(capB0*0.9)),
+               minF: Math.ceil(w.wF/(capB0*0.9))};
+    // ---- A侧 ----
+    const aF = v4DecodeAttFlops(m,Bs,Sq,tp_a,dp);
+    const f = v4DecodeAttFetch(m,Bs,Sq,tp_a,dp);
+    const attWA = q.att_bs*f.attElems/pp_a;
+    const kvA = (q.main_kv_bs*f.mainElems + q.swa_kv_bs*f.swaElems)/pp_a;
+    const commA = m.L*commAllreduceUs(Bs*m.d*q.comm_bs/Math.max(dp,1),tp_a,hw,hw.static)
+                + (pp_a>1?(pp_a-1)*commSendrecvUs(Bs*m.d*q.comm_bs,hw,hw.static):0);
+    const vec = vectorLatUs(m,q,hw,Bs,dp,vstatic);
+    const vecA = 0.5*(vec.fetchUs+vec.computeUs) + 0.5*vec.staticUs;   // A/F 粗对半分(norm/rope vs topk/swiglu)
+    const vecF = 0.5*(vec.fetchUs+vec.computeUs) + 0.5*vec.staticUs;
+    const tA = {
+      attCompute: aF.total/pp_a/(TF*cf)*1e6,
+      attWfetch: attWA/MBW*1e6,
+      kvFetch: kvA/MBW*1e6,
+      commA, vecA, kvReload: kvReloadUs,
+    };
+    tA.total = tA.attCompute+tA.attWfetch+tA.kvFetch+tA.commA+tA.vecA+tA.kvReload;
+    // ---- F侧 ----
+    const fF = ffnComputeFlops(m,Bs,dp,epc);
+    const ff = ffnFetchElems(m,Bs,dp,epc,es);
+    const ffnWF = q.exp_bs*ff.total/es/pp_f;
+    const commF = (epc>1? m.L*commAll2allUs(Bs*m.d*m.k_exp/epc*q.comm_bs/Math.max(dp,1),epc,hw,hw.static):0)
+                + (es>1? m.L*commAllreduceUs(Bs*m.d*q.comm_bs/Math.max(dp,1),es,hw,hw.static):0)
+                + (pp_f>1?(pp_f-1)*commSendrecvUs(Bs*m.d*q.comm_bs,hw,hw.static):0);
+    const tF = {
+      routerCompute: fF.router/pp_f/(TF*cf)*1e6,
+      expertCompute: fF.expert/pp_f/(TF*ecf)*1e6,
+      sharedCompute: fF.shared/pp_f/(TF*ecf)*1e6,
+      ffnWfetch: ffnWF/MBW*1e6,
+      commF, vecF,
+    };
+    tF.total = tF.routerCompute+tF.expertCompute+tF.sharedCompute+tF.ffnWfetch+tF.commF+tF.vecF;
+    // ---- 链路 + 汇总 ----
+    const linkBytes = m.L*2*Bs*m.d*q.act_bs/Math.max(dp,1);
+    const linkA = linkBytes/(linkBW*1e9*linkEff)*1e6;
+    const t = Object.assign({}, tA, tF, {linkA, linkBytes,
+      attTotal: tA.total, ffnTotal: tF.total});
+    t.total = tA.total + tF.total + linkA;
+    res.lat = t; res.latA = tA; res.latF = tF;
+    res.fetchBytes = {attW:attWA, kv:kvA, ffnW:ffnWF};
+  }
+
+  res.tpot_us = res.lat.total;
+  res.tps = 1e6/res.lat.total*res.B;
+  res.N_total = res.mode==="afd" ? res.cap.N_A+res.cap.N_F : res.cap.N;
+  res.tpsPerCard = res.tps/res.N_total;
+  res.mfu = ((res.lat.attCompute+res.lat.routerCompute+res.lat.expertCompute+res.lat.sharedCompute)/res.lat.total)*100;
+  res.bwUtil = ((res.fetchBytes.attW+res.fetchBytes.kv+res.fetchBytes.ffnW)/res.lat.total/MBW)*100;
+  res.hosts = Math.ceil(res.N_total/hw.cards_per_host);
+  const capB = hw.mem_capacity_gb*1e9;
+  if(res.mode==="afd"){
+    if(res.cap.usedA>capB) res.warnings.push(`A池每卡占用 ${fmtMB(res.cap.usedA)} 超出容量 ${fmtMB(capB)} —— 增大 TP_A/PP_A 或减小 batch`);
+    if(res.cap.usedF>capB) res.warnings.push(`F池每卡占用 ${fmtMB(res.cap.usedF)} 超出容量 ${fmtMB(capB)} —— 增大 EP_F/PP_F/ES`);
+    if(res.lat.linkA>res.lat.total*0.3) res.warnings.push(`AF链路耗时占比 ${(res.lat.linkA/res.lat.total*100).toFixed(1)}% 偏高 —— 检查链路带宽(当前 ${deploy.linkBW}GB/s)`);
+  } else {
+    if(res.cap.used>capB) res.warnings.push(`每卡占用 ${fmtMB(res.cap.used)} 超出容量 ${fmtMB(capB)} —— 增大 TP/PP/EP 或减小 batch`);
+  }
+  if(res.mfu>60) res.warnings.push(`算力占比 ${res.mfu.toFixed(1)}% 偏高（SRAM 型硬件预期 memory/开销主导）——检查算力效率/量化倍数设置`);
+  return res;
+}
+function fmtMB(b){ return b>=1e9 ? (b/1e9).toFixed(2)+" GB" : (b/1e6).toFixed(1)+" MB"; }
+function fmtN(n){ return Math.round(n).toLocaleString("en-US"); }
+if(typeof module!=="undefined"){ module.exports={PRESET_MODELS,PRESET_MACHINES,QUANT_SCHEMES,csa2Pattern,v4AttWeightElemsPerLayer,weightBytes,kvPerReq,v4DecodeAttFlops,ffnComputeFlops,v4DecodeAttFetch,ffnFetchElems,commAllreduceUs,commAll2allUs,commSendrecvUs,effBWforN,vectorLatUs,computeAll,fmtMB}; }
+</script>
+
+<!-- ================================================================ UI ================================================================= -->
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const num=id=>parseFloat($(id).value)||0;
+const int=id=>parseInt($(id).value)||0;
+
+function gather(){
+  const m = { L:int("m_L"), d:int("m_d"), Hq:int("m_Hq"), Hkv:1, v:int("m_v"),
+    head_dim:int("m_head_dim"), dc:int("m_dc"), o_groups:int("m_o_groups"), o_lora_rank:int("m_o_lora"),
+    n_win:int("m_n_win"), index_n_heads:int("m_idx_heads"), index_head_dim:int("m_idx_dim"),
+    index_topk:int("m_idx_topk"), ced_encoder_layers:int("m_ced_enc"),
+    h_moe_inter:int("m_moe_inter"), h_inter:int("m_h_inter"),
+    n_exp:int("m_n_exp"), k_exp:int("m_k_exp"), n_shared_exp:int("m_n_shared"), non_moe_layer:int("m_non_moe") };
+  const hw = { mem_capacity_gb:num("h_mem"), cards_per_host:int("h_cph"),
+    TFLOPS:num("h_tflops"), VTFLOPS:num("h_vtflops"), MBW_TB:num("h_mbw"), BW_GB:num("h_bw"),
+    BW_RDMA_Gb:num("h_rdma"), static:num("h_static"), vstatic:num("h_vstatic"),
+    TFLOPSeff:num("h_eff_tp"), VSeff:num("h_eff_vs"), MBW_TBeff:num("h_eff_mbw"),
+    intra_BWeff:num("h_eff_intra"), inter_BWeff:num("h_eff_inter") };
+  const scheme=$("q_scheme").value, sc=QUANT_SCHEMES[scheme];
+  const preset=PRESET_MODELS[$("m_preset").value];
+  const q = sc&&sc.skip ? {att_bs:preset.weight_byte_size, act_bs:preset.weight_byte_size, kv_bs:preset.main_kv_byte_size,
+                           exp_bs:preset.expert_weight_byte_size, comm_bs:1,
+                           main_kv_bs:preset.main_kv_byte_size, swa_kv_bs:preset.swa_kv_byte_size}
+    : {att_bs:num("q_w"), act_bs:num("q_a"), kv_bs:num("q_c"), exp_bs:num("q_e"), comm_bs:num("q_comm"),
+       main_kv_bs:num("q_c"), swa_kv_bs:num("q_c")};
+  const load = {in:int("ld_in"), out:int("ld_out"), b:int("ld_b")};
+  const mode=document.querySelector('input[name=mode]:checked').value;
+  const deploy = mode==="afd" ? {mode, tp_a:Math.max(1,int("af_tp_a")), pp_a:Math.max(1,int("af_pp_a")), dp:Math.max(1,int("af_dp")),
+      ep_f:Math.max(1,int("af_ep_f")), pp_f:Math.max(1,int("af_pp_f")), es:Math.max(1,int("af_es")),
+      linkBW:num("af_link_bw"), linkEff:num("af_link_eff"), bufMult:num("af_buf"),
+      kvoff:(document.querySelector('input[name=kvoff]:checked')||{value:"full"}).value,
+      sp:{buf:Math.max(1,int("sp_buf")), ratio:num("sp_ratio"), bw:num("sp_bw"), eff:num("sp_eff"), fixed:num("sp_fixed"), mask:num("sp_mask")}}
+    : {mode, tp:Math.max(1,int("i_tp")), pp:Math.max(1,int("i_pp")), ep:Math.max(1,int("i_ep")), es:Math.max(1,int("i_es")), bufMult:num("af_buf")};
+  return {m,hw,q,load,deploy};
+}
+
+function kpi(k,v,warn){ return `<div class="kpi${warn?" warn":""}"><div class="v">${v}</div><div class="k">${k}</div></div>`; }
+
+function render(res, a){
+  const {m,hw,q,load,deploy}=a;
+  const L=res.lat;
+  let k = "";
+  k += kpi("总参数量", (res.w.paramsTotal/1e12).toFixed(2)+"T");
+  k += kpi("权重总量 (w)", fmtMB(res.w.total));
+  k += kpi("KV/请求 @总长"+fmtN(res.S), fmtMB(res.kv.totalBytes));
+  k += kpi("TPOT", (L.total/1000).toFixed(2)+" ms", true);
+  if(res.mode==="afd"&&res.effective) k += kpi("实际计算 seq / B", fmtN(res.S)+" / "+fmtN(res.B), res.effective.clamped);
+  k += kpi("实例吞吐", fmtN(res.tps)+" tok/s");
+  k += kpi("总卡数", fmtN(res.N_total)+(res.mode==="afd"?` (A ${fmtN(res.cap.N_A)}+F ${fmtN(res.cap.N_F)})`:""));
+  k += kpi("整机数 (×"+hw.cards_per_host+")", fmtN(res.hosts));
+  k += kpi("算力占比", res.mfu.toFixed(1)+"%");
+  k += kpi("带宽占比", res.bwUtil.toFixed(1)+"%");
+  $("kpis").innerHTML = k;
+
+  const capB=hw.mem_capacity_gb*1e9;
+  if(res.mode==="afd"){
+    const pct = b => "("+(b/capB*100).toFixed(1)+"%)";
+    const wSumA = res.cap.attPerA+res.cap.embedPerA;
+    let t = `<table><tr><th>项目</th><th>A池每卡（容量 ${fmtMB(capB)}）</th><th>F池每卡（容量 ${fmtMB(capB)}）</th></tr>`;
+    t += `<tr><td>Attention 权重</td><td>${fmtMB(res.cap.attPerA)} ${pct(res.cap.attPerA)}<br><span style="color:var(--muted);font-size:10px">池总 ${fmtMB(res.cap.attPerA*res.cap.N_A)}</span></td><td>—</td></tr>`;
+    t += `<tr><td>Embedding</td><td>${fmtMB(res.cap.embedPerA)} ${pct(res.cap.embedPerA)}</td><td>—</td></tr>`;
+    t += `<tr><td><b>权重小计</b></td><td><b>${fmtMB(wSumA)} ${pct(wSumA)}</b></td><td><b>${fmtMB(res.cap.staticF)} ${pct(res.cap.staticF)}</b><br><span style="color:var(--muted);font-size:10px">池总 ${fmtMB(res.cap.staticF*res.cap.N_F)}</span></td></tr>`;
+    t += `<tr><td>路由专家权重</td><td>—</td><td>${fmtMB(res.cap.routedPerF)} ${pct(res.cap.routedPerF)}</td></tr>`;
+    t += `<tr><td>共享专家权重</td><td>—</td><td>${fmtMB(res.cap.sharedPerF)} ${pct(res.cap.sharedPerF)}</td></tr>`;
+    t += `<tr><td>Router</td><td>—</td><td>${fmtMB(res.cap.routerPer)} ${pct(res.cap.routerPer)}</td></tr>`;
+    const bufCfg = a.deploy.sp ? a.deploy.sp.buf : 10240;
+    const kvAnno = res.sparse.mode==="sparse" ? ` · 驻留=min(总长=${fmtN(res.S)}, buffer=${fmtN(bufCfg)})=${fmtN(res.sparse.bufferTokens)}` : "";
+    t += `<tr><td>KV 驻留 (B=${fmtN(res.B)})${res.sparse.mode==="sparse"?" <span class='tag'>sparse</span>":""}</td><td>${fmtMB(res.cap.kvPerA)} ${pct(res.cap.kvPerA)}<br><span style="color:var(--muted);font-size:10px">每请求 ${fmtMB(res.sparse.kvResidentPerReq)}${kvAnno} · 池总 ${fmtMB(res.cap.kvPerA*res.cap.N_A)}</span></td><td>—</td></tr>`;
+    if(res.sparse.mode==="sparse"){
+      t += `<tr><td>DDR 全量 KV（不占SRAM）</td><td>${fmtMB(res.sparse.ddrTotal)}（全量 ${fmtMB(res.sparse.kvFullPerReq)}/请求，密度倍数 ${res.sparse.density.toFixed(1)}×）</td><td>—</td></tr>`;
+    }
+    t += `<tr><td>激活/缓冲</td><td>${fmtMB(res.cap.actPerA)} ${pct(res.cap.actPerA)}</td><td>${fmtMB(res.cap.actPerF)} ${pct(res.cap.actPerF)}</td></tr>`;
+    t += `<tr class="total"><td>合计 / 余量</td><td>${fmtMB(res.cap.usedA)} ${pct(res.cap.usedA)}｜余 <b>${fmtMB(Math.max(0,capB-res.cap.usedA))}</b> ${res.cap.usedA<=capB?'<span class="ok">✓</span>':'<span class="bad">✗超</span>'}</td><td>${fmtMB(res.cap.usedF)} ${pct(res.cap.usedF)}｜余 <b>${fmtMB(Math.max(0,capB-res.cap.usedF))}</b> ${res.cap.usedF<=capB?'<span class="ok">✓</span>':'<span class="bad">✗超</span>'}</td></tr>`;
+    t += `<tr><td><b>全驻可容纳序列长度</b>（单卡KV）</td><td><b>${fmtN(res.cap.maxSeqFull)} tokens</b> @B=${fmtN(res.B)}（超出→seq 钳制）</td><td>—</td></tr>`;
+    t += `<tr><td><b>A池最大并发</b>（KV约束，含义见注）</td><td>全驻 <b>${fmtN(res.cap.maxBFull)}</b> / 稀疏驻留 <b>${fmtN(res.cap.maxBSparse)}</b> @seq=${fmtN(res.S)}</td><td>token 容量 <b>${fmtN(res.cap.maxTokensPerCard)}</b>（F池约束）</td></tr>`;
+    t += `<tr><td><b>实例实际并发上限</b></td><td colspan="2"><b>min(A池KV并发, F池token容量) = ${fmtN(Math.min(res.sparse.mode==="sparse"?res.cap.maxBSparse:res.cap.maxBFull, res.cap.maxTokensPerCard))}</b>（当前实际 B=${fmtN(res.B)}，超出时 TPOT 按此钳制）</td></tr>`;
+    t += `<tr><td><b>每卡专家数</b>（每层 ${Math.ceil(m.n_exp/Math.min(deploy.ep_f,m.n_exp))} 路由+${m.n_shared_exp} 共享，${res.cap.layersPerCard} 层/卡）</td><td>—</td><td><b>${res.cap.routedExpPerCard} 路由 + ${res.cap.sharedExpPerCard} 共享</b></td></tr>`;
+    t += `<tr><td><b>激活空间并行 token 容量</b>（${fmtMB(res.cap.actBytesPerToken)}/token/卡）</td><td>—</td><td><b>${fmtN(res.cap.maxTokensPerCard)} token/卡</b>（F池总 ${fmtN(res.cap.maxTokensTotal)}）</td></tr>`;
+    t += `<tr><td>满载最小卡数</td><td>${fmtN(res.cap.minA)}（含KV驻留）</td><td>${fmtN(res.cap.minF)}</td></tr>`;
+    t += `<tr><td>当前卡数</td><td>${fmtN(res.cap.N_A)}（TP_A×PP_A=${deploy.tp_a}×${deploy.pp_a}）</td><td>${fmtN(res.cap.N_F)}（PP_F×ES×EP_F=${deploy.pp_f}×${deploy.es}×${Math.min(deploy.ep_f,m.n_exp)}）</td></tr>`;
+    t += "</table>";
+    $("cap_table").innerHTML = t;
+    // A池最大并发
+    const freeKVdisp = capB*0.95 - (res.cap.attPerA+res.cap.embedPerA) - res.cap.actPerA;
+    let cn = `<b>『A池最大并发』含义</b>：单实例 A 池在当前总序列长度下可同时服务的请求数（batch）上限——由 <b>A池 KV 容量</b>决定（V4 为 MQA：KV 不被 TP 切分、仅被 PP_A 摊薄到各卡，故并发÷PP_A 线性放大）。<br><b>计算逻辑</b>：maxB = ⌊(卡容量×0.95 − 权重小计/卡 − 激活/卡) ÷ (每请求 KV 驻留 ÷ PP_A)⌋<br><span class="mono" style="color:var(--muted)">= ⌊(${fmtMB(capB)}×0.95 − ${fmtMB(wSumA)} − ${fmtMB(res.cap.actPerA)}) ÷ (${fmtMB(res.sparse.mode==="sparse"?res.sparse.kvResidentPerReq:res.sparse.kvFullPerReq)} ÷ ${deploy.pp_a})⌋ → 全驻 <b>${fmtN(res.cap.maxBFull)}</b> / 稀疏驻留 <b>${fmtN(res.cap.maxBSparse)}</b></span><br>全驻口径用 KV(总长=${fmtN(res.S)}=输入+输出)；稀疏口径用 KV(min(总长,buffer))——总长>buffer 时驻留封顶为 KV(buffer)，并发按密度倍数放大。`;
+    if(res.sparse.mode==="sparse"){
+      const bufCfg2 = a.deploy.sp ? a.deploy.sp.buf : 10240;
+      cn += `<br><b>稀疏offload（buffer 配置=${fmtN(bufCfg2)} → 生效=min(seq,buffer)=${fmtN(res.sparse.bufferTokens)}）</b>：SRAM 驻留=${fmtMB(res.sparse.kvResidentPerReq)}/请求，全量 ${fmtMB(res.sparse.kvFullPerReq)}/请求 下沉 DDR；每步重载 ${fmtMB(res.sparse.kvReloadBytes)}×B（暴露 ${(res.sparse.kvReloadUs/1000).toFixed(2)}ms，掩盖率口径）——<b>长序列（seq>buffer）下密度倍数 ${res.sparse.density.toFixed(1)}× 才兑现</b>；短序列（seq≤buffer）驻留=全驻、buffer 调大不改变占用（只放大重载量），对照 docs：V4.1 短序列 sparse 无收益。`;
+    }
+    cn += `<br><b>实例实际并发上限 = min(A池KV并发, F池token容量) = ${fmtN(Math.min(res.sparse.mode==="sparse"?res.cap.maxBSparse:res.cap.maxBFull, res.cap.maxTokensPerCard))}</b>——配置 B 超出时 TPOT 按此钳制（实际 B=${fmtN(res.B)}）。全驻单卡可容纳序列长度 ${fmtN(res.cap.maxSeqFull)} tokens（@B=${fmtN(res.B)}）。`;
+    cn += `<br>F池权重与上下文长度/并发无关（AFD"驻留集与上下文解耦"）——规模由模型结构唯一决定（最小 ${fmtN(res.cap.minF)} 卡）；每卡剩余 ${fmtMB(Math.max(0,capB*0.95-res.cap.staticF))} 激活空间 → 并行 token 容量 ${fmtN(res.cap.maxTokensPerCard)}/卡（${fmtN(res.cap.maxTokensTotal)}/F池）。`;
+    $("cap_note").innerHTML = cn;
+  } else {
+    let t = `<table><tr><th>项目</th><th>每卡</th></tr>`;
+    t += `<tr><td>Attention 权重</td><td>${fmtMB(res.cap.attPer)}</td></tr>`;
+    t += `<tr><td>路由专家权重</td><td>${fmtMB(res.cap.routedPer)}</td></tr>`;
+    t += `<tr><td>共享专家权重</td><td>${fmtMB(res.cap.sharedPer)}</td></tr>`;
+    t += `<tr><td>Router</td><td>${fmtMB(res.cap.routerPer)}</td></tr>`;
+    t += `<tr><td>Embedding</td><td>${fmtMB(res.cap.embedPer)}</td></tr>`;
+    t += `<tr><td>KV Cache (B=${fmtN(res.B)})</td><td>${fmtMB(res.cap.kvPer)}</td></tr>`;
+    t += `<tr><td>激活/缓冲</td><td>${fmtMB(res.cap.actBuf)}</td></tr>`;
+    t += `<tr class="total"><td>合计</td><td>${fmtMB(res.cap.used)} / ${fmtMB(capB)} ${res.cap.used<=capB?'<span class="ok">✓</span>':'<span class="bad">✗超</span>'}</td></tr>`;
+    t += `<tr><td>满载最小卡数</td><td>${fmtN(res.cap.minCards)}</td></tr>`;
+    t += `<tr><td>当前卡数（正交网格）</td><td>${fmtN(res.cap.N)}</td></tr>`;
+    t += "</table>";
+    $("cap_note").textContent = "整体模式（对照）：权重+KV 同池驻留，KV 随 batch 线性增长；attention 在 EP/ES 维复制驻留（工具每卡公式口径，README 说明）。";
+  }
+
+  const us=v=>v>=1000?(v/1000).toFixed(2)+" ms":v.toFixed(1)+" µs";
+  let items;
+  if(res.mode==="afd"){
+    items=[["A侧·Attention计算",L.attCompute],["A侧·Attn权重访存",L.attWfetch],["A侧·KV读取",L.kvFetch]];
+    if(res.sparse.mode==="sparse") items.push(["A侧·KV稀疏重载",L.kvReload]);
+    items.push(["A侧·通信(TP_A)",L.commA],["A侧·向量",L.vecA],
+           ["F侧·Router计算",L.routerCompute],["F侧·专家计算",L.expertCompute],["F侧·共享专家计算",L.sharedCompute],
+           ["F侧·专家权重访存",L.ffnWfetch],["F侧·通信(EP/ES)",L.commF],["F侧·向量",L.vecF],
+           ["AF链路传输",L.linkA]);
+  } else {
+    items=[["Attention计算",L.attCompute],["Router计算",L.routerCompute],["专家计算",L.expertCompute],["共享专家计算",L.sharedCompute],
+           ["Attn权重访存",L.attWfetch],["KV读取",L.kvFetch],["专家权重访存",L.ffnWfetch],["通信",L.comm],["向量",L.vec]];
+  }
+  let t = `<table><tr><th>组成</th><th>耗时</th><th>占比</th></tr>`;
+  for(const it of items) t += `<tr><td>${it[0]}</td><td>${us(it[1])}</td><td>${(it[1]/L.total*100).toFixed(1)}%</td></tr>`;
+  t += `<tr class="total"><td>TPOT 合计</td><td>${us(L.total)}</td><td>100%</td></tr></table>`;
+  if(res.effective && res.effective.clamped) t += `<div class="note" style="color:var(--accent2)">⚠ 实际计算使用: 总序列长度=${fmtN(res.effective.S)}（输入+输出）, B=${fmtN(res.effective.B)}（配置 总长=${fmtN(res.effective.S_cfg)}, B=${fmtN(res.effective.B_cfg)} → ${res.effective.notes.join("；")}）</div>`;
+  if(res.mode==="afd") t += `<div class="note">A侧合计 ${us(L.attTotal)}（${(L.attTotal/L.total*100).toFixed(1)}%）· F侧合计 ${us(L.ffnTotal)}（${(L.ffnTotal/L.total*100).toFixed(1)}%）· AF链路 ${us(L.linkA)}（${(L.linkA/L.total*100).toFixed(1)}%）——串行相加口径</div>`;
+  else t += `<div class="note">Attention 侧合计 ${us(L.attTotal)}（${(L.attTotal/L.total*100).toFixed(1)}%）· FFN 侧合计 ${us(L.ffnTotal)}（${(L.ffnTotal/L.total*100).toFixed(1)}%）</div>`;
+  $("lat_table").innerHTML = t;
+  drawStackedBar(items, L.total);
+
+  const wb=$("warnbox");
+  if(res.warnings.length){ wb.style.display="block"; wb.innerHTML="<b>⚠ 容量/配置警告</b><br>"+res.warnings.map(x=>"· "+x).join("<br>"); }
+  else wb.style.display="none";
+  const an=[];
+  an.push(`<b>结构判读</b>：TPOT=${(L.total/1000).toFixed(2)}ms（B=${fmtN(res.B)}，实例吞吐 ${fmtN(res.tps)} tok/s，${fmtN(res.tpsPerCard)} tok/s/卡）——A/Attn 侧 ${us(L.attTotal)}、F/FFN 侧 ${us(L.ffnTotal)}${res.mode==="afd"?"、链路 "+us(L.linkA):""}`);
+  an.push(`带宽利用率 ${res.bwUtil.toFixed(1)}%（每步访存 ${fmtMB(res.fetchBytes.attW+res.fetchBytes.kv+res.fetchBytes.ffnW)}，40TB/s 级 SRAM 带宽使访存项大幅缩小——符合 SRAM 型硬件"瓶颈从带宽转移到容量/开销"的调研结论）；算力占比 ${res.mfu.toFixed(1)}%`);
+  const vecShare = res.mode==="afd"?(L.vecA+L.vecF)/L.total:L.vec/L.total;
+  an.push(`向量/静态开销占比 ${(vecShare*100).toFixed(1)}%——调低"向量静态时延/层"（当前 ${hw.vstatic}µs，工具 A 系标定值）可模拟编译期静态调度架构（LPU 调研：kernel 边界开销→0 后 TPOT 显著下降）`);
+  an.push(`容量结论：单卡 ${fmtMB(capB)} 驻留 ${(res.w.paramsTotal/1e12).toFixed(1)}T(w${q.att_bs*8}bit) 需 <b>${fmtN(res.N_total)} 卡（≈${fmtN(res.hosts)} 整机）</b>；"以片换容量"系数 ≈ ${fmtN(res.w.total/capB)}×——对照 LPU 调研（70B 需 ~576 片 = 350×，20T 需 ~2 万片 = 2 万×）`);
+  if(res.mode==="afd"){
+    if(res.sparse.mode==="sparse"){
+      an.push(`<b>稀疏 KV offload 判读</b>（docs 报告口径）：驻留/全量 = ${fmtMB(res.sparse.kvResidentPerReq)}/${fmtMB(res.sparse.kvFullPerReq)}（密度倍数 ${res.sparse.density.toFixed(1)}×）；每步重载原始 ${res.sparse.kvReloadRawUs.toFixed(0)}µs、计入 ${res.sparse.kvReloadUs.toFixed(0)}µs（fixed 30µs×${m.L}=${(30*m.L/1000).toFixed(1)}ms 固定项占主导）——${res.sparse.kvResidentPerReq<res.sparse.kvFullPerReq?"长序列场景：密度倍数兑现为 A 池并发上限放大 " + fmtN(Math.max(1,res.sparse.density)) + "×":"短序列（seq≤buffer=10240）场景：驻留=全驻，仅付重载开销（对照 docs：V4.1-Flash 短序列 sparse 增益 0.99×，无收益）"}`);
+    }
+    an.push(`<b>F 池并行能力</b>：每卡 ${res.cap.routedExpPerCard} 路由+${res.cap.sharedExpPerCard} 共享专家（${fmtMB(3*m.d*m.h_moe_inter*q.exp_bs)}/专家），权重占 ${ (res.cap.staticF/capB*100).toFixed(1)}% → 剩余 ${fmtMB(Math.max(0,capB*0.95-res.cap.staticF))} 激活空间（${fmtMB(res.cap.actBytesPerToken)}/token）→ <b>每卡可同时处理 ${fmtN(res.cap.maxTokensPerCard)} token、F 池共 ${fmtN(res.cap.maxTokensTotal)}</b>${res.B>res.cap.maxTokensPerCard?"——⚠ 当前 B 已超单卡 token 容量（激活空间不足，需增大 EP_F 或降低装载密度）":""}；当前 B=${fmtN(res.B)} 占用 ${fmtMB(res.cap.actPerF)}`);
+  }
+  $("analysis").innerHTML = an.map(x=>"· "+x).join("<br><br>");
+  $("caliber").innerHTML = `口径: ①V4权重结构/CSA2 KV存储/PA计算与访存公式移植自 pd_latency_estimator.py(V4分支), 逐项相加(compute+fetch+comm+vector); ②MQA KV不被TP切分、仅PP切分(工具口径); ③通信为简化模型(环形带宽项+树形静态跳数, 大EP用log2跳, README); ④FFN访存为 weight-stationary(每步读本rank全部驻留专家权重, 工具口径); ⑤共享专家计算为本工具新增口径(原工具未计入, README); ⑥AF链路=每层双向B×d×act_bs; ⑦向量A/F侧按5:5粗分。全部推断性口径详见 af_model_analyzer/README.md。`;
+}
+
+function drawStackedBar(items,total){
+  const colors = n => n.includes("计算")?"#5b9dff" : (n.includes("访存")||n.includes("KV")?"#3ecf8e" : (n.includes("通信")||n.includes("链路")?"#ffb454":"#b48cff"));
+  const W=560, H=34, X0=10;
+  let svg=`<svg width="100%" viewBox="0 0 ${W} ${H+18}" style="max-width:640px">`;
+  let x=X0;
+  for(const it of items){
+    const w=Math.max(0.5, it[1]/total*(W-X0-8));
+    svg+=`<rect x="${x.toFixed(1)}" y="6" width="${w.toFixed(1)}" height="${H-10}" fill="${colors(it[0])}" opacity="0.85"><title>${it[0]}: ${it[1].toFixed(1)}µs (${(it[1]/total*100).toFixed(1)}%)</title></rect>`;
+    x+=w;
+  }
+  svg+=`<line x1="${X0}" y1="${H-2}" x2="${W-8}" y2="${H-2}" stroke="#2a3650"/>`;
+  svg+=`<text x="${X0}" y="${H+12}" fill="#8296b3" font-size="10">0</text><text x="${W-8}" y="${H+12}" fill="#8296b3" font-size="10" text-anchor="end">${(total/1000).toFixed(2)} ms</text>`;
+  svg+="</svg>";
+  $("lat_chart").innerHTML=svg;
+}
+
+function calc(){
+  const a=gather();
+  $("ld_total").textContent = (int("ld_in")+int("ld_out")).toLocaleString("en-US");
+  const res=computeAll(a.m,a.q,a.hw,a.load,a.deploy);
+  const pat=csa2Pattern(a.m.L,a.m.ced_encoder_layers);
+  const cnt={swa:0,full:0,reuse:0,reindex:0}; pat.modes.forEach(x=>cnt[x]++);
+  $("m_pattern_info").innerHTML=`CSA2逐层模式(自动生成, 对齐v4.1模式): <span class="tag">swa×${cnt.swa}</span><span class="tag">full×${cnt.full}</span><span class="tag">reuse×${cnt.reuse}</span><span class="tag">reindex×${cnt.reindex}</span> · 压缩比: 编码器=2 / 解码器=1`;
+  render(res,a);
+}
+
+function suggest(){
+  const a=gather();
+  const capB=a.hw.mem_capacity_gb*1e9*0.9;
+  const w=weightBytes(a.m,a.q);
+  const expertB=3*a.m.d*a.m.h_moe_inter*a.q.exp_bs;
+  const sharedPerLayer=expertB*a.m.n_shared_exp;
+  const perCardTarget=capB*0.85;
+  const expPerRank=Math.max(1,Math.floor((perCardTarget-sharedPerLayer)/expertB));
+  const ep=Math.ceil(a.m.n_exp/expPerRank);
+  const pp_a=a.m.L;
+  const tp_a=Math.max(1,Math.ceil(w.wA/(pp_a*capB*0.35)));
+  $("af_pp_f").value=a.m.L; $("af_ep_f").value=ep; $("af_es").value=1;
+  $("af_pp_a").value=pp_a; $("af_tp_a").value=tp_a;
+  calc();
+  $("analysis").innerHTML += `<br><br>· <b>建议配置</b>：F池 EP_F=${ep}（每rank每层≈${expPerRank}专家，单专家 ${fmtMB(expertB)}）+ PP_F=${a.m.L}；A池 TP_A=${tp_a} + PP_A=${pp_a}（A池权重 ${fmtMB(w.wA)}÷${fmtN(pp_a*tp_a)}卡，预留 ≥55% 容量给 KV）。`;
+}
+
+function applyModelPreset(name){
+  const p=PRESET_MODELS[name];
+  $("m_L").value=p.L; $("m_d").value=p.d; $("m_Hq").value=p.Hq; $("m_v").value=p.v;
+  $("m_head_dim").value=p.head_dim; $("m_dc").value=p.dc; $("m_o_groups").value=p.o_groups;
+  $("m_o_lora").value=p.o_lora_rank; $("m_n_win").value=p.n_win; $("m_idx_heads").value=p.index_n_heads;
+  $("m_idx_dim").value=p.index_head_dim; $("m_idx_topk").value=p.index_topk;
+  $("m_ced_enc").value=p.ced_encoder_layers; $("m_moe_inter").value=p.h_moe_inter;
+  $("m_n_exp").value=p.n_exp; $("m_k_exp").value=p.k_exp; $("m_n_shared").value=p.n_shared_exp;
+  $("m_h_inter").value=p.h_inter; $("m_non_moe").value=p.non_moe_layer;
+}
+function applyHwPreset(name){
+  const p=PRESET_MACHINES[name];
+  $("h_mem").value=p.mem_capacity_gb; $("h_cph").value=p.cards_per_host;
+  $("h_tflops").value=p.TFLOPS; $("h_vtflops").value=p.VTFLOPS; $("h_mbw").value=p.MBW_TB;
+  $("h_bw").value=p.BW_GB; $("h_rdma").value=p.BW_RDMA_Gb; $("h_static").value=p.intra_static;
+  $("h_eff_tp").value=p.D.TFLOPSeff; $("h_eff_vs").value=p.D.VSeff; $("h_eff_mbw").value=p.D.MBW_TBeff;
+  $("h_eff_intra").value=p.D.intra_BWeff; $("h_eff_inter").value=p.D.inter_BWeff;
+}
+function applyQuant(name){
+  const s=QUANT_SCHEMES[name];
+  if(s&&s.skip){ $("q_w").value=1; $("q_a").value=1; $("q_c").value=0.5; $("q_e").value=0.5; return; }
+  $("q_w").value=s.weight; $("q_a").value=s.act; $("q_c").value=s.kv; $("q_e").value=s.expert;
+}
+$("m_preset").onchange=e=>applyModelPreset(e.target.value);
+$("h_preset").onchange=e=>applyHwPreset(e.target.value);
+$("q_scheme").onchange=e=>applyQuant(e.target.value);
+document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=e=>{
+  $("deploy_afd").style.display = e.target.value==="afd"?"block":"none";
+  $("deploy_int").style.display = e.target.value==="int"?"block":"none";
+});
+document.querySelectorAll('input[name=kvoff]').forEach(r=>r.onchange=e=>{
+  $("kvoff_params").style.display = e.target.value==="sparse"?"grid":"none";
+  $("kvoff_note").style.display = e.target.value==="sparse"?"block":"none";
+  calc();
+});
+// 所有输入实时重算（含稀疏buffer等参数，修改即生效）
+document.querySelectorAll("input,select").forEach(el=>{
+  el.addEventListener("input", calc);
+  el.addEventListener("change", calc);
+});
+$("btn_calc").onclick=calc;
+$("btn_suggest").onclick=suggest;
+$("btn_reset").onclick=()=>{ applyModelPreset("deepseek-v4.1-ultra-20t"); applyHwPreset("A8"); applyQuant("w4a4c4"); calc(); };
+calc();
+</script>
+</body>
+</html>
