@@ -72,8 +72,7 @@ ok(r.cap.minF > 20000 && r.cap.minF < 23000, "F池满载最小卡数 ≈ 2.2万"
 ok(r.lat.total > 0 && r.lat.attTotal > 0 && r.lat.ffnTotal > 0 && r.lat.linkA > 0, "A/F/链路耗时均 > 0");
 ok(Math.abs(r.lat.attTotal + r.lat.ffnTotal + r.lat.linkA - r.lat.total) < 1e-6, "A+F+链路 = TPOT");
 ok(r.warnings.length === 0 || (r.effective && r.effective.clamped), "默认(full回退)配置: 无警告或有钳制说明", r.warnings);
-ok(r.effective && r.effective.B === 49 && r.effective.clamped, "B=64 被F池激活空间钳制 → 实际 B=49（显存约束计算）", r.effective && r.effective.B);
-ok(r.warnings.some(x=>/batch/.test(x)), "钳制警告给出实际使用的 batch");
+ok(r.effective && r.effective.B === 64 && !r.effective.clamped, "B=64 不再被钳制（n_shared=0 释放激活空间）", r.effective && r.effective.B);
 ok(r.cap.maxSeqFull > 100000, "全驻单卡可容纳序列长度 >100K tokens", r.cap.maxSeqFull);
 ok(r.cap.maxBFull > 1000, "全驻最大并发 >1000 @短seq", r.cap.maxBFull);
 console.log("    A池/卡 " + core.fmtMB(r.cap.usedA) + " (KV " + core.fmtMB(r.cap.kvPerA) + ") / F池/卡 " + core.fmtMB(r.cap.usedF));
@@ -86,11 +85,33 @@ const r2 = core.computeAll(M, q, hw2, load, deploy);
 ok(r2.lat.total < r.lat.total * 0.5, "vstatic=0 (编译期静态调度) 时 TPOT 减半以上", (r2.lat.total / 1000).toFixed(2) + "ms vs " + (r.lat.total / 1000).toFixed(2) + "ms");
 
 // ---------- 7. 整体模式 ----------
-console.log("[6] 整体模式 (对照)");
+console.log("[6] 整体模式 (真整合对照)");
 const dInt = { mode: "int", tp: 8, pp: 61, ep: 384, es: 1, bufMult: 8 };
 const ri = core.computeAll(M, q, hw, load, dInt);
 ok(ri.lat.total > 0 && ri.cap.used > 0, "整体模式可计算");
-ok(ri.cap.N === 8 * 61 * 384, "整体模式卡数=TP×PP×EP", ri.cap.N);
+ok(ri.cap.N === 8 * 61, "整体模式卡数=TP×PP（真整合并行策略，非分离正交网格）", ri.cap.N);
+ok(ri.warnings.some(x => /ES×EP/.test(x)), "ES×EP≠TP 时自动归一为 TP 并提示（单卡共驻 attn+ffn）");
+const wSumCard = ri.cap.attPer+ri.cap.embedPer+ri.cap.routedPer+ri.cap.sharedPer+ri.cap.routerPer;
+const wTotal = ri.w.att+ri.w.embed+ri.w.routed+ri.w.shared+ri.w.router;
+const wExpI = wTotal - ri.w.shared + ri.w.shared*(8/1);   // 共享专家不被EP切分, TP卡间复制
+ok(Math.abs(ri.cap.N*wSumCard - wExpI) < wExpI*1e-6, "整合模式驻留守恒: N×每卡(attn+ffn) = 总权重 + 共享专家TP复制", (ri.cap.N*wSumCard/1e12).toFixed(3) + "TB vs " + (wExpI/1e12).toFixed(3) + "TB");
+const dIntC = { mode: "int", tp: 128, pp: 61, ep: 128, es: 1, bufMult: 8 };
+const ric = core.computeAll(M, q, hw, load, dIntC);
+ok(ric.cap.N === 128 * 61, "守恒配置(ES×EP=TP=128): N=TP×PP=7,808", ric.cap.N);
+ok(!ric.warnings.some(x => /ES×EP/.test(x)), "ES×EP=TP 时无归一警告");
+const wSumCardC = ric.cap.attPer+ric.cap.embedPer+ric.cap.routedPer+ric.cap.sharedPer+ric.cap.routerPer;
+ok(Math.abs(ric.cap.N*wSumCardC - (wTotal - ric.w.shared + ric.w.shared*(128/1))) < wTotal*1e-6, "守恒配置同样满足: N×每卡 = 总权重 + 共享专家TP复制");
+ok(ric.cap.ffnSub > ric.cap.attSub*100, "单卡 FFN 切片远大于 attention 切片（20T 专家主导）", core.fmtMB(ric.cap.ffnSub) + " vs " + core.fmtMB(ric.cap.attSub));
+ok(ric.cap.used > hw.mem_capacity_gb * 1e9, "20T@A8 整合部署超容（DP=1 不可行对照——容量根源决定需 AF 分离/专家卸载/DP）", core.fmtMB(ric.cap.used));
+// DP: ES×EP = TP×DP (对齐主工具 EP=DP×TP 口径)
+const dIntD = { mode: "int", tp: 128, pp: 61, ep: 512, es: 1, dp: 4, bufMult: 8 };
+const rD = core.computeAll(M, q, hw, load, dIntD);
+ok(rD.cap.N === 128 * 61 * 4, "DP=4: 实例卡数 N=TP×PP×DP=31,232", rD.cap.N);
+ok(!rD.warnings.some(x => /ES×EP/.test(x)), "ES×EP=512=TP×DP=128×4 守恒无归一警告");
+ok(Math.abs(rD.cap.N * rD.cap.routedPer - rD.w.routed) < rD.w.routed * 1e-6, "DP 专家全分布守恒: N×每卡路由专家 = 总量（÷PP×ES×EP=÷PP×TP×DP）");
+ok(Math.abs(rD.cap.N * rD.cap.attPer - rD.w.att * 4) < rD.w.att * 4 * 1e-6, "attention ×DP 复制: N×每卡attention = 总量×DP");
+ok(rD.cap.Bdp === 16 && rD.cap.used > 300e6 && rD.cap.used <= hw.mem_capacity_gb * 1e9, "DP=4 整合模式可行: 每卡 ~366MB ≤ 500MB（DP≥3 即可行）", core.fmtMB(rD.cap.used));
+ok(rD.lat.total > 0 && rD.tps > 0, "DP 模式时延/吞吐按副本口径可计算（B/DP=16, 吞吐=B/TPOT）");
 console.log("    每卡 " + core.fmtMB(ri.cap.used) + " / TPOT " + (ri.lat.total / 1000).toFixed(2) + "ms");
 
 // ---------- 8. v4.1-flash 对照模型 ----------
@@ -148,15 +169,39 @@ const loadUI = { in: 131072, out: 512, b: 64 };
 const rui = core.computeAll(M, q, hw, loadUI, dsp);
 ok(rui.sparse.mode === "sparse" && rui.sparse.kvResidentPerReq < rui.sparse.kvFullPerReq, "UI默认@128K sparse: 驻留=min(131584,10240)<全量（buffer 主导）");
 ok(rui.sparse.density > 9, "UI默认@128K: 密度倍数>9×（长序列 sparse 价值场景）", rui.sparse.density.toFixed(1) + "×");
-ok(rui.effective.B === 49, "UI默认: B 仍被 F池激活空间钳制为 49", rui.effective.B);
+ok(rui.effective.B === 64, "UI默认: B=64 无需钳制（n_shared=0）", rui.effective.B);
 ok(rui.sparse.bufferTokens === 10240, "生效 buffer=10240（seq>buffer 封顶）", rui.sparse.bufferTokens);
 console.log("    UI默认@128K: 全驻/req " + core.fmtMB(rui.sparse.kvFullPerReq) + " → 驻留/req " + core.fmtMB(rui.sparse.kvResidentPerReq) + "（密度 " + rui.sparse.density.toFixed(1) + "×）");
 ok(r.cap.layersPerCard === 1, "PP_F=61 → 每卡 1 层");
-ok(r.cap.routedExpPerCard === 10 && r.cap.sharedExpPerCard === 1, "每卡专家 = 10 路由 + 1 共享 (ceil(3712/384)=10)", { routed: r.cap.routedExpPerCard, shared: r.cap.sharedExpPerCard });
+ok(r.cap.routedExpPerCard === 10 && r.cap.sharedExpPerCard === 0, "每卡专家 = 10 路 + 0 共享 (n_shared=0, ceil(3712/384)=10)", { routed: r.cap.routedExpPerCard, shared: r.cap.sharedExpPerCard });
 ok(r.cap.actBytesPerToken === 2 * 24 * 4096 * 0.5 + 2 * 7168 * 0.5, "激活空间/token = 105,472B (2×k×D×act + 2×d×act)", r.cap.actBytesPerToken);
 ok(r.cap.maxTokensPerCard > 0, "每卡并行 token 容量 > 0", r.cap.maxTokensPerCard);
 ok(r.cap.maxTokensTotal === r.cap.maxTokensPerCard * r.cap.N_F, "F池总并行容量 = 每卡×N_F");
 console.log("    F池静态 " + core.fmtMB(r.cap.staticF) + "/卡（权重装载 " + (r.cap.staticF / (hw.mem_capacity_gb * 1e9) * 100).toFixed(1) + "%）→ 并行 " + r.cap.maxTokensPerCard + " token/卡 × " + r.cap.N_F.toLocaleString() + " 卡");
+
+// ---------- 10. 专家权重卸载 (层流式) ----------
+console.log("[10] 专家权重卸载 (层流式: 其他层在DDR, 每卡驻当前层)");
+const dE = Object.assign({}, deploy, { expoff: "streaming", exps: { bw: 100, eff: 0.8, mask: 0.5 }, pp_f: 8 });
+const rE = core.computeAll(M, q, hw, loadUI, dE);
+ok(rE.expoff.mode === "streaming" && rE.cap.layersResident === 1 && rE.cap.layersPerCard === 8, "层流式: 每卡驻 1/8 层");
+const rE8s = core.computeAll(M, q, hw, loadUI, Object.assign({}, dE, { expoff: "stationary" }));
+ok(rE.cap.staticF < rE8s.cap.staticF, "F池静态驻留缩小（驻1层 vs 同PP_F驻留8层）", core.fmtMB(rE.cap.staticF) + " vs " + core.fmtMB(rE8s.cap.staticF));
+ok(rE8s.cap.usedF > hw.mem_capacity_gb * 1e9, "对照: 驻留@PP_F=8 每卡 3.6GB 超容（层流式正是解此超容）", core.fmtMB(rE8s.cap.usedF));
+ok(rE.cap.maxTokensPerCard > rE8s.cap.maxTokensPerCard, "token 容量 vs 同PP_F驻留放大（驻留超容时为0）", rE.cap.maxTokensPerCard + " vs " + rE8s.cap.maxTokensPerCard);
+const dE2 = Object.assign({}, dE, { ep_f: 768 });
+const rE2 = core.computeAll(M, q, hw, loadUI, dE2);
+ok(rE2.cap.maxTokensPerCard > r.cap.maxTokensPerCard && rE2.cap.staticF < hw.mem_capacity_gb * 1e9 * 0.6, "EP_F=768 流式: 静态<60%容量、token 容量显著放大", rE2.cap.maxTokensPerCard + " tok/卡, 静态 " + core.fmtMB(rE2.cap.staticF));
+ok(rE.lat.expertLoad > 0, "专家加载耗时计入 F 侧", (rE.lat.expertLoad / 1000).toFixed(2) + "ms");
+ok(Math.abs(rE.lat.attTotal + rE.lat.ffnTotal + rE.lat.linkA - rE.lat.total) < 1e-6, "A+F+链路=TPOT（含专家加载）");
+ok(rE.cap.minF < r.cap.minF, "F池满载最小卡数降至单层口径", rE.cap.minF + " vs " + r.cap.minF);
+ok(rE.cap.N_F === 8 * 384, "N_F=PP_F×ES×EP=3,072（卡数大减）", rE.cap.N_F);
+const dE61 = Object.assign({}, dE, { pp_f: 61 });
+const rE61 = core.computeAll(M, q, hw, loadUI, dE61);
+ok(rE61.expoff.expertLoadBytes === 0 && rE61.lat.expertLoad === 0, "PP_F=L=61: 层流式退化为驻留（加载量 0）");
+const rE61s = core.computeAll(M, q, hw, loadUI, Object.assign({}, dE61, { expoff: "stationary" }));
+ok(Math.abs(rE61.cap.routedPerF - rE61s.cap.routedPerF) / rE61s.cap.routedPerF < 0.10, "PP_F=L: 流式与驻留的路由专家占用近似一致（退化自洽，差<10%——部分加载截断所致）", core.fmtMB(rE61.cap.routedPerF) + " vs " + core.fmtMB(rE61s.cap.routedPerF));
+ok(!rE61.expoff.partial, "PP_F=L + EP_F=384 + n_shared=0: 不触发部分加载（空间足够）", rE61.expoff.partial);
+console.log("    层流式@PP_F=8: F池静态 " + core.fmtMB(rE.cap.staticF) + "/卡（驻1层）, 每步加载 " + core.fmtMB(rE.expoff.expertLoadBytes) + " → 计入 " + (rE.lat.expertLoad / 1000).toFixed(2) + "ms; N_F=" + rE.cap.N_F.toLocaleString() + " vs 驻留 23,424; token容量 " + rE.cap.maxTokensPerCard + "/卡 vs 49");
 
 console.log("\n========== 结果: " + pass + " 通过, " + fail + " 失败 ==========");
 process.exit(fail ? 1 : 0);
