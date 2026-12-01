@@ -15,6 +15,8 @@
 引擎验证:    node af_model_analyzer/verify.js     （81 项断言，全部通过）
 渲染验证:    node af_model_analyzer/test_render_int.js （mock DOM 实测模式切换渲染）
 默认结果:    node af_model_analyzer/dump_default.js  （打印当前默认配置的完整计算结果）
+MFU分析:     node af_model_analyzer/mfu_analysis.js （B=32/16/8 的 MFU 变化 + TPOT 分解 + what-if 杠杆推演）
+MFU上限:     node af_model_analyzer/mfu_ceiling.js  （各部署形态的 MFU 理论天花板 + 逐项开销分解）
 ```
 
 **默认配置**（2026-11-30 按需求调整）：**整体模式** TP32+PP1+DP8+EP256+ES1（ES×EP=256=TP×DP ✓ 守恒）、B=32、**稀疏 KV offload 开启**（buffer=10240）、**专家权重卸载（层流式）开启**、**共享专家 n_shared=0**、输入 128K、量化 w4a4c4。
