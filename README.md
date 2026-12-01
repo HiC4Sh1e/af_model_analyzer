@@ -17,6 +17,7 @@
 默认结果:    node af_model_analyzer/dump_default.js  （打印当前默认配置的完整计算结果）
 MFU分析:     node af_model_analyzer/mfu_analysis.js （B=32/16/8 的 MFU 变化 + TPOT 分解 + what-if 杠杆推演）
 MFU上限:     node af_model_analyzer/mfu_ceiling.js  （各部署形态的 MFU 理论天花板 + 逐项开销分解）
+SRAM读验证:  node af_model_analyzer/verify_ffnWfetch.js （流式下 ffnWfetch 按驻留专家数计算的精确验证）
 ```
 
 **默认配置**（2026-11-30 按需求调整）：**整体模式** TP32+PP1+DP8+EP256+ES1（ES×EP=256=TP×DP ✓ 守恒）、B=32、**稀疏 KV offload 开启**（buffer=10240）、**专家权重卸载（层流式）开启**、**共享专家 n_shared=0**、输入 128K、量化 w4a4c4。
@@ -25,7 +26,14 @@ MFU上限:     node af_model_analyzer/mfu_ceiling.js  （各部署形态的 MFU 
 
 界面：左侧配置（模型/硬件/量化/负载/部署），右侧结果（KPI 卡片、容量分析表、TPOT 分解表+堆叠条形图、警告与结构判读）。**所有输入（含稀疏 buffer 等参数）修改即实时重算**；"建议配置"按钮自动给出满足容量的 AF 切分（F 池按单专家大小凑 EP、A 池预留 KV 空间的 TP_A）。
 
-**A 池最大并发**：单实例 A 池在当前 seq 下可同时服务的请求数（batch）上限，由 A 池 KV 容量决定——`maxB = ⌊(卡容量×0.95 − 权重小计/卡 − 激活/卡) ÷ (每请求 KV 驻留 ÷ PP_A)⌋`（V4 MQA：KV 不被 TP 切分、仅被 PP_A 摊薄，并发随 PP_A 线性放大）；全驻口径用 KV(seq)、稀疏口径用 KV(min(seq,buffer))。**实例实际并发上限 = min(A池KV并发, F池激活空间 token 容量)**，配置 B 超出时 TPOT 按此钳制。容量表每项含占卡容量百分比、池总量与余量；KV 行标注 `驻留=min(seq, buffer)` 的生效值（seq≤buffer 时调大 buffer 不改变 SRAM 占用、只放大每步重载量——短序列 sparse 无收益的 docs 结论）。
+**A 池最大并发**：单实例 A 池在当前 seq 下可同时服务的请求数（batch）上限，由 A 池 KV 容量决定——`maxB = ⌊(卡容量×0.95 − 权重小计/卡 − 激活/卡) ÷ (每请求 KV 驻留 ÷ PP_A)⌋`（V4 MQA：KV 不被 TP 切分、仅被 PP_A 摊薄，并发随 PP_A 线性放大）；全驻口径用 KV(seq)、稀疏口径用 KV(min(seq,buffer))。**A 实例并发与 B_ffn**（2026-12-01 四次修正·权重优先）：A 实例 `B = min(配置 B, A池并发上限)`——A池并发由 KV 容量决定（全驻/稀疏两口径），无 F 池钳制。**B_ffn 公式（权重优先）**：
+```
+① 部分加载判定(纯权重口径):  kAvail = ⌊(卡容量×0.95 − 共享 − Router) ÷ 单专家字节⌋
+                               kLoaded = min(kNeed, kAvail)   [kNeed=⌈n_exp/EP⌉]
+② 权重最终占用:              staticF = kLoaded×单专家字节 + 共享 + Router
+③ B_ffn = maxTokensPerCard = ⌊(卡容量×0.95 − staticF) ÷ 每token激活字节⌋
+```
+专家权重优先占用空间（不与激活竞争），剩余空间用于 token 激活——B_ffn 与 maxTokensPerCard **严格一致**（同一公式）。默认 AFD（EP_F=384）：staticF=425.8MB < 475MB → 不触发部分加载，B_ffn=466，actPerF=49.1MB；EP_F=128 时 kNeed=29 超容 → 截断 10/29，staticF=440.5MB，B_ffn=327。FFN 的激活空间与 TPOT 均按 B_ffn 计（非配置 batch）。容量表每项含占卡容量百分比、池总量与余量；KV 行标注 `驻留=min(seq, buffer)` 的生效值（seq≤buffer 时调大 buffer 不改变 SRAM 占用、只放大每步重载量——短序列 sparse 无收益的 docs 结论）。
 
 ## 预置模型：DeepSeek-V4.1-Ultra-20T
 
@@ -69,6 +77,7 @@ Decode 侧使用 D 效率组（TFLOPSeff 0.7 / VSeff 0.7 / MBW_TBeff 0.7 / inter
 
 - **实例卡数 N = TP×PP×DP**；**单卡同时驻 attention 切片（÷TP×PP，DP 间复制）与 FFN 专家切片（÷PP×ES×EP）**——专家切分度自动归一 **ES×EP = TP×DP**（对齐主工具 EP=DP×TP 口径：专家摊到每 stage 全部 TP×DP 卡，`N×每卡路由专家 = 总量` 守恒，有验证断言）；不一致时归一并提示；
 - **DP 语义**：数据并行副本——attention/embed 随 DP 复制（N×每卡 attention = 总量×DP）、共享专家在 EP rank 间复制（不被 EP 切分，工具口径）、batch 按 DP 摊薄（每副本 B/DP，TPOT 按副本口径计算、实例吞吐 = B/TPOT）、KV 随 B/DP 缩小；
+- **FFN token 口径**（2026-12-01 修正）：整体模式 FFN token = **`Bdp×DP×k_exp`**（总 token-expert 对，B=32→768），传入 `ffnComputeFlops(m, ffnTokens, k_exp, epc)`（dp=k_exp → 内部 tokens=B，expert=6×(B×k_exp/epc)×d×D×L）；**每卡 FFN token = ffnTokens/epc**（768/256=3 对/卡）；**FFN 激活 = 每卡token×(2×h_moe_inter+2×d)×act_bs**（0.034MB/卡），计入总占用。EP all2all 通信数据同步用 B（总）而非 Bdp。修正后 expert FLOPs 按 B=32（全副本）计，较修正前（Bdp=4）增大 DP=8 倍——修正了"权重跨 DP 共享但计算仅用本副本 token"的口径不一致；
 - **关键对照结论（已验证）**：DP=1 时 20T@A8 整合**不可行**（TP≤Hq=128、PP≤L=61 → 每卡 FFN ≥1.28GB）；**DP≥3 后专家摊薄可行**（默认 DP=4：N=31,232 卡、每卡 ~366MB——与 AFD F 池 EP=384×PP=61 同构）；DP 的代价 = attention×DP 复制 + 副本 batch 摊薄。
 
 ## F 池专家权重卸载（层流式 + **部分加载**，两种部署模式通用）
@@ -76,6 +85,7 @@ Decode 侧使用 D 效率组（TFLOPSeff 0.7 / VSeff 0.7 / MBW_TBeff 0.7 / inter
 配置在"部署"卡片内、模式选择之后（<b>AF 分离与整体模式共用同一组配置</b>）：分段按钮"③ 专家权重驻留 / ④ 专家权重卸载（层流式）"，参数：加载带宽（默认 100GB/s）、带宽效率（0.8）、掩盖率（0.5）；**无固定开销、无 buffer**（按指定口径）。
 
 - **语义**：SRAM 仅驻**当前层**专家权重（每卡 1 层），其余层放 DDR、每步按层轮转加载 (L/PP−1) 层；PP=L 时退化为驻留（加载量 0）；
+- **流式下专家权重 SRAM 读（2026-12-01 修正）**：整体模式流式时 `ffnWfetch` 按**实际驻留专家数（kLoaded）**计算，而非单卡全部分配数（nExpPerRank）——仅读当前驻留 1 层的 kLoaded 个专家权重（其余层走 DDR expertLoad），且访存项**不再乘部分加载放大比**（计算项仍乘 ffnRatio）：默认配置下 ffnWfetch 从 1.44ms（驻留全量）降至 0.003ms（kLoaded=2, 1 层）；
 - **部分加载策略（新增）**：若单层专家权重超出可用显存（扣除激活/attention/KV 后），**仅加载能容纳的专家数**（如需 10 个只加载 8 个），并给出明确警告——"单层需 X 个路由专家，可用显存仅容 Y 个，每步仅完成 Y/X 的专家路由计算，其余 token-expert 对延迟至后续轮次，FFN 侧耗时 ×X/Y"。容量表新增红色行"⚠ 专家部分加载"（需求数/加载数/放大比）；0 个都放不下时给出 ❌ 提示（需增大 EP 或 DP）；
 - **显存影响**：F 池/单卡静态驻留按 1 层 + 部分截断计；F 池最小卡数降至单层口径（~364 卡/层），token 容量随释放空间放大；
 - **时延影响**：每步每卡加载量 = (L/PP−1)×(截断后每层驻留)，耗时 = 加载量/(带宽×效率)×(1−掩盖率)，计入 FFN 侧（"专家权重加载(DDR)"条目）；部分加载时 FFN 侧（计算+访存+加载）整体 × 需求/加载比；

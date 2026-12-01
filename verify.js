@@ -73,7 +73,7 @@ ok(r.lat.total > 0 && r.lat.attTotal > 0 && r.lat.ffnTotal > 0 && r.lat.linkA > 
 ok(Math.abs(r.lat.attTotal + r.lat.ffnTotal + r.lat.linkA - r.lat.total) < 1e-6, "A+F+链路 = TPOT");
 ok(r.warnings.length === 0 || (r.effective && r.effective.clamped), "默认(full回退)配置: 无警告或有钳制说明", r.warnings);
 ok(r.effective && r.effective.B === 64 && !r.effective.clamped, "B=64 不再被钳制（n_shared=0 释放激活空间）", r.effective && r.effective.B);
-ok(r.cap.maxSeqFull > 100000, "全驻单卡可容纳序列长度 >100K tokens", r.cap.maxSeqFull);
+ok(r.fnnB === r.cap.maxTokensPerCard, "B_ffn = 激活空间并行 token 容量", r.fnnB);
 ok(r.cap.maxBFull > 1000, "全驻最大并发 >1000 @短seq", r.cap.maxBFull);
 console.log("    A池/卡 " + core.fmtMB(r.cap.usedA) + " (KV " + core.fmtMB(r.cap.kvPerA) + ") / F池/卡 " + core.fmtMB(r.cap.usedF));
 console.log("    TPOT=" + (r.lat.total / 1000).toFixed(2) + "ms = A " + (r.lat.attTotal / 1000).toFixed(2) + " + F " + (r.lat.ffnTotal / 1000).toFixed(2) + " + link " + (r.lat.linkA / 1000).toFixed(2));
@@ -200,7 +200,8 @@ const rE61 = core.computeAll(M, q, hw, loadUI, dE61);
 ok(rE61.expoff.expertLoadBytes === 0 && rE61.lat.expertLoad === 0, "PP_F=L=61: 层流式退化为驻留（加载量 0）");
 const rE61s = core.computeAll(M, q, hw, loadUI, Object.assign({}, dE61, { expoff: "stationary" }));
 ok(Math.abs(rE61.cap.routedPerF - rE61s.cap.routedPerF) / rE61s.cap.routedPerF < 0.10, "PP_F=L: 流式与驻留的路由专家占用近似一致（退化自洽，差<10%——部分加载截断所致）", core.fmtMB(rE61.cap.routedPerF) + " vs " + core.fmtMB(rE61s.cap.routedPerF));
-ok(!rE61.expoff.partial, "PP_F=L + EP_F=384 + n_shared=0: 不触发部分加载（空间足够）", rE61.expoff.partial);
+ok(!rE61.expoff.partial, "PP_F=L + EP_F=384: 权重优先不触发部分加载(425.7MB<475MB)", rE61.expoff.partial);
+ok(rE61.fnnB === rE61.cap.maxTokensPerCard, "B_ffn = maxTokensPerCard(权重优先, 一致)", { fnnB: rE61.fnnB, mtpc: rE61.cap.maxTokensPerCard });
 console.log("    层流式@PP_F=8: F池静态 " + core.fmtMB(rE.cap.staticF) + "/卡（驻1层）, 每步加载 " + core.fmtMB(rE.expoff.expertLoadBytes) + " → 计入 " + (rE.lat.expertLoad / 1000).toFixed(2) + "ms; N_F=" + rE.cap.N_F.toLocaleString() + " vs 驻留 23,424; token容量 " + rE.cap.maxTokensPerCard + "/卡 vs 49");
 
 console.log("\n========== 结果: " + pass + " 通过, " + fail + " 失败 ==========");

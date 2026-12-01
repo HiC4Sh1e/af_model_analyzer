@@ -527,6 +527,10 @@ function computeAll(m, q, hw, load, deploy){
     }
     const N = tp*pp*dpV;                     // 实例卡数 = TP×PP×DP
     const Bdp = B/dpV;                       // 每 DP 副本并发（batch 摊薄）
+    // ---- FFN token: Bdp×DP×k_exp (总token-expert对), 每卡 = /epc ----
+    const ffnTokens = Bdp * dpV * m.k_exp;             // B × k_exp (总)
+    const ffnTokensPerCard = ffnTokens / epc;           // B × k_exp / epc (每卡)
+    const actBytesFFN = ffnTokensPerCard * (2*m.h_moe_inter*q.act_bs + 2*m.d*q.act_bs);  // FFN激活/卡
     const attPer = w.att/(tp*pp);            // attention/embed: ÷TP×PP, DP 间复制
     const embedPer = w.embed/(tp*pp);
     // ---- KV offload (两种模式通用) ----
@@ -561,7 +565,7 @@ function computeAll(m, q, hw, load, deploy){
         res.warnings.push(`⚠ 整合·专家部分加载: 单层需 ${kNeed} 个路由专家（${fmtMB(kNeed*expBytes)}），可用显存 ${fmtMB(avail)}（扣除 attn/KV/激活后）仅容 <b>${kLoaded}</b> 个——每步仅完成 ${kLoaded}/${kNeed} 的专家路由计算，FFN 侧耗时 ×${ratio.toFixed(2)}${kLoaded===0?"（❌ 连 1 个专家都放不下：需增大 EP 或 DP）":""}`);
       }
     }
-    const used = attPer+routedPer+sharedPer+routerPer+embedPer+kvPer+actBufI;
+    const used = attPer+routedPer+sharedPer+routerPer+embedPer+kvPer+actBufI+actBytesFFN;
     // ---- KV 稀疏重载 (Bdp 口径) + 专家加载 ----
     let kvReloadUs = 0;
     if(kvoff==="sparse"){
@@ -588,21 +592,41 @@ function computeAll(m, q, hw, load, deploy){
     res.expoff = streaming ? {mode:"streaming", layersResident:1, layersPerCard,
       expertLoadBytes, expertLoadUs, partial:partialInfo, minF_stream:Math.ceil((w.wF/m.L)/(hw.mem_capacity_gb*1e9*0.9))}
       : {mode:"stationary", layersResident:layersPerCard, layersPerCard, expertLoadBytes:0, expertLoadUs:0, partial:null};
-    res.cap = {N, epc, esV, dp:dpV, Bdp, attPer, routedPer, sharedPer, routerPer, embedPer, kvPer, actBuf:actBufI, used,
+    res.cap = {N, epc, esV, dp:dpV, Bdp, ffnTokens, ffnTokensPerCard, actBytesFFN,
+               attPer, routedPer, sharedPer, routerPer, embedPer, kvPer, actBuf:actBufI, used,
                attSub: attPer+embedPer, ffnSub: routedPer+sharedPer+routerPer,
                layersPerCard, kNeed, expBytes, maxSeqFull,
                cap: hw.mem_capacity_gb*1e9, minCards: Math.ceil(w.total/(hw.mem_capacity_gb*1e9*0.9))};
     if(tp > m.Hq) res.warnings.push(`整合模式: TP=${tp} > Hq=${m.Hq}（attention 头切分上限）——attention 无法按 TP 切满，每卡 attention 占用按 TP 计仅为近似`);
     const aF = v4DecodeAttFlops(m,Bdp,S,tp,1);
-    const fF = ffnComputeFlops(m,Bdp,1,epc);
+    // FFN: 传入 ffnTokens(=B×k_exp), dp=k_exp → 内部 tokens=B, expert=6*(B*k_exp/epc)*d*D*L
+    const fF = ffnComputeFlops(m, ffnTokens, m.k_exp, epc);
     const f = v4DecodeAttFetch(m,Bdp,S,tp,1);
-    const ff = ffnFetchElems(m,Bdp,1,epc,esV);
+    const ff = ffnFetchElems(m, ffnTokens, m.k_exp, epc, esV);
     const attW = q.att_bs*f.attElems/pp;
     const kvB = (q.main_kv_bs*f.mainElems + q.swa_kv_bs*f.swaElems)/pp;
-    const ffnB = q.exp_bs*ff.total/esV/pp;
+    // ---- 专家权重 SRAM 读: 流式按实际驻留专家数(kLoaded)计, 不按全部分配数 ----
+    let ffnB = q.exp_bs*ff.total/esV/pp;     // weight-stationary 默认: 全部层×全部专家
+    let ffnWfRatio = ffnRatio;               // 部分加载放大默认作用于访存
+    if(streaming){
+      // 流式: SRAM 仅读当前驻留层, 专家权重部分按 kLoaded 缩放
+      const routedFull = Math.ceil(m.n_exp/epc);
+      const routedSRAM = partialInfo ? partialInfo.kLoaded : routedFull;
+      const sharedN = m.n_shared_exp;
+      // 专家权重元素(gate+up+down, 线性于专家数)
+      const weightElemsFull = (routedFull + sharedN) * 3 * m.d * m.h_moe_inter / esV;
+      const weightElemsSRAM = (routedSRAM + sharedN) * 3 * m.d * m.h_moe_inter / esV;
+      // 非权重部分(router+激活)不随驻留数缩放
+      const nonWeightElems = ff.perLayer - weightElemsFull;
+      // 驻留层的实际元素(1层, 其余层走DDR expertLoad)
+      const perLayerSRAM = weightElemsSRAM + nonWeightElems;
+      ffnB = q.exp_bs * perLayerSRAM;
+      // SRAM 读已按实际驻留数计, 访存项不再乘部分加载放大比(计算项仍乘)
+      ffnWfRatio = 1;
+    }
     const commB = Bdp*m.d*q.comm_bs;
     const commUs = m.L*commAllreduceUs(commB,tp,hw,hw.static)
-                 + (epc>1? m.L*commAll2allUs(Bdp*m.d*m.k_exp/epc*q.comm_bs,epc,hw,hw.static):0)
+                 + (epc>1? m.L*commAll2allUs(Bdp*dpV*m.d*m.k_exp/epc*q.comm_bs,epc,hw,hw.static):0)
                  + (esV>1? m.L*commAllreduceUs(commB,esV,hw,hw.static):0)
                  + (pp>1? (pp-1)*commSendrecvUs(commB,hw,hw.static):0);
     const vec = vectorLatUs(m,q,hw,Bdp,1,vstatic);
@@ -613,7 +637,7 @@ function computeAll(m, q, hw, load, deploy){
       sharedCompute: fF.shared/pp/(TF*ecf)*1e6*ffnRatio,
       attWfetch: attW/MBW*1e6,
       kvFetch: kvB/MBW*1e6,
-      ffnWfetch: ffnB/MBW*1e6*ffnRatio,
+      ffnWfetch: ffnB/MBW*1e6*ffnWfRatio,
       expertLoad: expertLoadUs*ffnRatio,
       kvReload: kvReloadUs,
       comm: commUs, vec: vec.total,
@@ -645,14 +669,33 @@ function computeAll(m, q, hw, load, deploy){
     const actBytesPerToken = 2*m.k_exp*m.h_moe_inter*q.act_bs + 2*m.d*q.act_bs; // SwiGLU中间(k×D×2)+输入输出(d×2)
     let staticF = routedPerF+sharedPerF+routerPerF;
     const capB0 = hw.mem_capacity_gb*1e9;
-    let maxTokensPerCard = Math.max(0, Math.floor((capB0*0.95 - staticF)/actBytesPerToken));
-    let partialInfo = null;   // 专家部分加载: 单层专家超容时截断
+    // ---- 专家部分加载策略 (streaming, 权重优先): 权重超过卡容量时截断, 激活用剩余空间 ----
+    let partialInfo = null;
+    if(expoff==="streaming"){
+      const expBytes = 3*m.d*m.h_moe_inter*q.exp_bs;   // 单个路由专家字节
+      const kNeed = Math.ceil(m.n_exp/epc);            // 单层需要的路由专家数
+      // 权重优先: 可用空间 = 卡容量×0.95 (不扣激活——激活优先级低于权重)
+      const weightAvail = capB0*0.95;
+      const kAvail = Math.floor((weightAvail - sharedPerF - routerPerF)/expBytes);
+      const kLoaded = Math.max(0, Math.min(kNeed, kAvail));
+      if(kLoaded < kNeed){
+        const ratio = kNeed/Math.max(kLoaded,1);
+        routedPerF = kLoaded*expBytes;                 // 驻留截断为 kLoaded 个专家
+        staticF = routedPerF+sharedPerF+routerPerF;
+        partialInfo = {kNeed, kLoaded, ratio, availF: weightAvail, expBytes};
+        res.warnings.push(`⚠ F池·专家部分加载(权重优先): 单层需 ${kNeed} 个路由专家（${fmtMB(kNeed*expBytes)}），卡容量 ${fmtMB(weightAvail)} 仅容 <b>${kLoaded}</b> 个——每步仅完成 ${kLoaded}/${kNeed} 的专家路由计算，F 侧耗时 ×${ratio.toFixed(2)}${kLoaded===0?"（❌ 连 1 个专家都放不下：需增大 EP_F 或 PP_F）":""}`);
+      }
+    }
+    // ---- B_ffn = 激活空间并行 token 容量 = (卡容量×0.95 − 权重最终占用) ÷ 每token激活字节 ----
+    const maxTokensPerCard = Math.max(0, Math.floor((capB0*0.95 - staticF)/actBytesPerToken));
+    const B_fnn = maxTokensPerCard;
+    const maxTokensTotal = maxTokensPerCard * N_F;   // F池总token容量(所有卡)
     // ---- A池 KV 模式 ----
     const kvoff = deploy.kvoff||"full";
     const sp = deploy.sp||{};
     const spBuf = Math.max(1, sp.buf||10240);
     const actBytesA = m.d*q.act_bs*(deploy.bufMult||8);
-    // ---- 显存约束钳制: 配置 seq/B 超约束 → 按最大约束计算, 记录实际使用值 ----
+    // ---- 显存约束钳制: A实例 B = min(配置B, A池并发上限), 只看A池KV ----
     let S_eff = S, B_eff = B, bindConstraint = "";
     const clampNotes = [];
     for(let iter=0; iter<2; iter++){   // 两遍迭代(A侧激活缓冲随B_eff微调, 收敛极快)
@@ -668,12 +711,13 @@ function computeAll(m, q, hw, load, deploy){
       }
       mB = Math.max(mB, 0);
       if(B_eff > mB){ B_eff = mB; bindConstraint = "A池KV容量"; }
-      if(B_eff > maxTokensPerCard){ B_eff = maxTokensPerCard; bindConstraint = "F池激活空间"; }
     }
     if(B_eff < B) clampNotes.push(`batch: ${fmtN(B)} → <b>${fmtN(Math.max(B_eff,0))}</b>（${bindConstraint}约束）`);
     if(S_eff < S) clampNotes.push(`序列长度: ${fmtN(S)} → <b>${fmtN(Math.max(S_eff,0))}</b>（A池KV容量·全驻单请求约束）`);
     const Bs = Math.max(1, B_eff), Sq = Math.max(1, S_eff);
+    // B_ffn 已在上方计算(权重优先口径), 此处赋值给 res
     res.S = Sq; res.B = Bs;
+    res.fnnB = B_fnn;   // FFN 实际计算用的 token 数 = 激活空间并行 token 容量(与 maxTokensPerCard 一致)
     res.effective = {S:Sq, B:Bs, S_cfg:S, B_cfg:B, clamped:(Bs!==B)||(Sq!==S), notes:clampNotes, constraint:bindConstraint};
     if(res.effective.clamped) res.warnings.push("配置超出显存约束，已按实际值计算："+clampNotes.map(x=>x.replace(/<\/?b>/g,"")).join("；"));
     // ---- KV 驻留(按实际 seq/batch) ----
@@ -682,30 +726,10 @@ function computeAll(m, q, hw, load, deploy){
     const kvPerA = kvResidentPerReq*Bs/pp_a;
     const actPerA = Bs*actBytesA;
     const usedA = attPerA+embedPerA+kvPerA+actPerA;
-    const actPerF = Bs*actBytesPerToken;
-    // ---- 专家部分加载策略 (streaming): 单层专家权重空间不足时只加载一部分专家 ----
-    if(expoff==="streaming"){
-      const expBytes = 3*m.d*m.h_moe_inter*q.exp_bs;   // 单个路由专家字节
-      const kNeed = Math.ceil(m.n_exp/epc);            // 单层需要的路由专家数
-      const availF = capB0*0.95 - actPerF;             // F池卡可用(扣除激活)
-      const kAvail = Math.floor((availF - sharedPerF - routerPerF)/expBytes);
-      const kLoaded = Math.max(0, Math.min(kNeed, kAvail));
-      if(kLoaded < kNeed){
-        const ratio = kNeed/Math.max(kLoaded,1);
-        routedPerF = kLoaded*expBytes;                 // 驻留截断为 kLoaded 个专家
-        staticF = routedPerF+sharedPerF+routerPerF;
-        maxTokensPerCard = Math.max(0, Math.floor((capB0*0.95 - staticF)/actBytesPerToken));
-        partialInfo = {kNeed, kLoaded, ratio, availF, expBytes};
-        res.warnings.push(`⚠ F池·专家部分加载: 单层需 ${kNeed} 个路由专家（${fmtMB(kNeed*expBytes)}），可用显存 ${fmtMB(availF)}（扣除激活）仅容 <b>${kLoaded}</b> 个——每步仅完成 ${kLoaded}/${kNeed} 的专家路由计算，其余 token-expert 对延迟至后续轮次，F 侧耗时 ×${ratio.toFixed(2)}${kLoaded===0?"（❌ 连 1 个专家都放不下：需增大 EP_F 或 PP_F）":""}`);
-      }
-    }
+    const actPerF = B_fnn*actBytesPerToken;   // FFN 激活空间按 B_ffn(=激活空间并行token容量)计
     const usedF = staticF+actPerF;
-    // ---- 全驻可容纳序列长度(单卡KV) / 两种模式最大batch (供容量分析显示) ----
+    // ---- 两种模式最大batch (供容量分析显示) ----
     const freeKV = capB0*0.95 - attPerA - embedPerA - actPerA;
-    let maxSeqFull = 0;
-    { let lo=1, hi=1<<30;
-      while(lo<=hi){ const mid=Math.floor((lo+hi)/2);
-        if(Bs*kvPerReq(m,q,mid).totalBytes/pp_a <= freeKV){ maxSeqFull=mid; lo=mid+1; } else hi=mid-1; } }
     const maxBFull = Math.max(0, Math.floor(freeKV/Math.max(kvFullPerReq/pp_a,1e-9)));
     const maxBSparse = Math.max(0, Math.floor(freeKV/Math.max(kvPerReq(m,q,Math.min(Sq,spBuf)).totalBytes/pp_a,1e-9)));
     // ---- 稀疏重载时延 (工具口径: fixed×L + B×ratio×KV(buffer)/(bw×eff)×(1-mask)) ----
@@ -727,7 +751,7 @@ function computeAll(m, q, hw, load, deploy){
                routedPerF, sharedPerF, routerPer: routerPerF, actPerF, usedF, staticF,
                layersPerCard, layersResident, routedExpPerCard, sharedExpPerCard, actBytesPerToken,
                maxTokensPerCard, maxTokensTotal: maxTokensPerCard*N_F,
-               maxSeqFull, maxBFull, maxBSparse,
+               maxBFull, maxBSparse,
                cap: capB0,
                minA: Math.ceil((w.wA + kvResidentPerReq*Bs)/(capB0*0.9)),
                minF: expoff==="streaming" ? Math.ceil((w.wF/m.L)/(capB0*0.9)) : Math.ceil(w.wF/(capB0*0.9))};
@@ -748,10 +772,10 @@ function computeAll(m, q, hw, load, deploy){
       commA, vecA, kvReload: kvReloadUs,
     };
     tA.total = tA.attCompute+tA.attWfetch+tA.kvFetch+tA.commA+tA.vecA+tA.kvReload;
-    // ---- F侧 ----
+    // ---- F侧: TPOT 按实际并发上限(B_fnn)计, 不按配置 batch ----
     const ffnRatio = partialInfo ? partialInfo.ratio : 1;   // 部分加载: FFN 计算需多轮完成
-    const fF = ffnComputeFlops(m,Bs,dp,epc);
-    const ff = ffnFetchElems(m,Bs,dp,epc,es);
+    const fF = ffnComputeFlops(m,B_fnn,1,epc);   // B_fnn=实际并发上限(总), dp=1 不再除
+    const ff = ffnFetchElems(m,B_fnn,1,epc,es);
     let ffnWF = q.exp_bs*ff.total/es/pp_f;             // weight-stationary: 每步读本rank全部驻留层专家
     let expertLoadUs = 0, expertLoadBytes = 0;
     if(expoff==="streaming"){
@@ -761,9 +785,9 @@ function computeAll(m, q, hw, load, deploy){
       expertLoadUs = expertLoadBytes/eoBw*1e6*(1-(exps.mask!==undefined?exps.mask:0.5));   // 无固定开销、无buffer
       res.expoff.expertLoadBytes = expertLoadBytes; res.expoff.expertLoadUs = expertLoadUs;
     }
-    const commF = (epc>1? m.L*commAll2allUs(Bs*m.d*m.k_exp/epc*q.comm_bs/Math.max(dp,1),epc,hw,hw.static):0)
-                + (es>1? m.L*commAllreduceUs(Bs*m.d*q.comm_bs/Math.max(dp,1),es,hw,hw.static):0)
-                + (pp_f>1?(pp_f-1)*commSendrecvUs(Bs*m.d*q.comm_bs,hw,hw.static):0);
+    const commF = (epc>1? m.L*commAll2allUs(B_fnn*m.d*m.k_exp/epc*q.comm_bs,epc,hw,hw.static):0)
+                + (es>1? m.L*commAllreduceUs(B_fnn*m.d*q.comm_bs,es,hw,hw.static):0)
+                + (pp_f>1?(pp_f-1)*commSendrecvUs(B_fnn*m.d*q.comm_bs,hw,hw.static):0);
     const tF = {
       routerCompute: fF.router/pp_f/(TF*cf)*1e6*ffnRatio,
       expertCompute: fF.expert/pp_f/(TF*ecf)*1e6*ffnRatio,
@@ -774,8 +798,8 @@ function computeAll(m, q, hw, load, deploy){
     };
     tF.total = tF.routerCompute+tF.expertCompute+tF.sharedCompute+tF.ffnWfetch+tF.expertLoad+tF.commF+tF.vecF;
     if(expoff==="streaming" && expertLoadUs > tF.total*0.3) res.warnings.push(`专家卸载加载耗时 ${ (expertLoadUs/1000).toFixed(2) }ms 占 F 侧 ${(expertLoadUs/tF.total*100).toFixed(0)}%——PP_F 过小导致加载量过大，建议增大 PP_F 或 EP_F`);
-    // ---- 链路 + 汇总 ----
-    const linkBytes = m.L*2*Bs*m.d*q.act_bs/Math.max(dp,1);
+    // ---- 链路 + 汇总 (链路按实际并发上限) ----
+    const linkBytes = m.L*2*B_fnn*m.d*q.act_bs;
     const linkA = linkBytes/(linkBW*1e9*linkEff)*1e6;
     const t = Object.assign({}, tA, tF, {linkA, linkBytes,
       attTotal: tA.total, ffnTotal: tF.total});
@@ -888,11 +912,9 @@ function render(res, a){
     }
     t += `<tr><td>激活/缓冲</td><td>${fmtMB(res.cap.actPerA)} ${pct(res.cap.actPerA)}</td><td>${fmtMB(res.cap.actPerF)} ${pct(res.cap.actPerF)}</td></tr>`;
     t += `<tr class="total"><td>合计 / 余量</td><td>${fmtMB(res.cap.usedA)} ${pct(res.cap.usedA)}｜余 <b>${fmtMB(Math.max(0,capB-res.cap.usedA))}</b> ${res.cap.usedA<=capB?'<span class="ok">✓</span>':'<span class="bad">✗超</span>'}</td><td>${fmtMB(res.cap.usedF)} ${pct(res.cap.usedF)}｜余 <b>${fmtMB(Math.max(0,capB-res.cap.usedF))}</b> ${res.cap.usedF<=capB?'<span class="ok">✓</span>':'<span class="bad">✗超</span>'}</td></tr>`;
-    t += `<tr><td><b>全驻可容纳序列长度</b>（单卡KV）</td><td><b>${fmtN(res.cap.maxSeqFull)} tokens</b> @B=${fmtN(res.B)}（超出→seq 钳制）</td><td>—</td></tr>`;
-    t += `<tr><td><b>A池最大并发</b>（KV约束，含义见注）</td><td>全驻 <b>${fmtN(res.cap.maxBFull)}</b> / 稀疏驻留 <b>${fmtN(res.cap.maxBSparse)}</b> @seq=${fmtN(res.S)}</td><td>token 容量 <b>${fmtN(res.cap.maxTokensPerCard)}</b>（F池约束）</td></tr>`;
-    t += `<tr><td><b>实例实际并发上限</b></td><td colspan="2"><b>min(A池KV并发, F池token容量) = ${fmtN(Math.min(res.sparse.mode==="sparse"?res.cap.maxBSparse:res.cap.maxBFull, res.cap.maxTokensPerCard))}</b>（当前实际 B=${fmtN(res.B)}，超出时 TPOT 按此钳制）</td></tr>`;
+    t += `<tr><td><b>A池并发上限</b>（KV约束，含义见注）</td><td>全驻 <b>${fmtN(res.cap.maxBFull)}</b> / 稀疏驻留 <b>${fmtN(res.cap.maxBSparse)}</b> @seq=${fmtN(res.S)}</td><td>—</td></tr>`;
     t += `<tr><td><b>每卡专家数</b>（每层 ${Math.ceil(m.n_exp/Math.min(deploy.ep_f,m.n_exp))} 路由+${m.n_shared_exp} 共享，驻 <b>${res.cap.layersResident}</b>/${res.cap.layersPerCard} 层/卡${res.expoff&&res.expoff.mode==="streaming"?" · 卸载模式":""}）</td><td>—</td><td><b>${res.cap.routedExpPerCard} 路由 + ${res.cap.sharedExpPerCard} 共享</b></td></tr>`;
-    t += `<tr><td><b>激活空间并行 token 容量</b>（${fmtMB(res.cap.actBytesPerToken)}/token/卡）</td><td>—</td><td><b>${fmtN(res.cap.maxTokensPerCard)} token/卡</b>（F池总 ${fmtN(res.cap.maxTokensTotal)}）</td></tr>`;
+    t += `<tr><td><b>激活空间并行 token 容量</b>（${fmtMB(res.cap.actBytesPerToken)}/token/卡）</td><td>—</td><td><b>${fmtN(res.cap.maxTokensPerCard)} token/卡</b>（F池总 ${fmtN(res.cap.maxTokensTotal)}）<br><span style="color:var(--muted);font-size:10px"><b>B_ffn = ${fmtN(res.fnnB||0)}</b>——FFN 激活/TPOT 按此值计（非配置 B=${fmtN(res.B)}）</span></td></tr>`;
     t += `<tr><td>满载最小卡数</td><td>${fmtN(res.cap.minA)}（含KV驻留）</td><td>${fmtN(res.cap.minF)}</td></tr>`;
     t += `<tr><td>当前卡数</td><td>${fmtN(res.cap.N_A)}（TP_A×PP_A=${deploy.tp_a}×${deploy.pp_a}）</td><td>${fmtN(res.cap.N_F)}（PP_F×ES×EP_F=${deploy.pp_f}×${deploy.es}×${Math.min(deploy.ep_f,m.n_exp)}）</td></tr>`;
     t += "</table>";
@@ -904,7 +926,7 @@ function render(res, a){
       const bufCfg2 = a.deploy.sp ? a.deploy.sp.buf : 10240;
       cn += `<br><b>稀疏offload（buffer 配置=${fmtN(bufCfg2)} → 生效=min(seq,buffer)=${fmtN(res.sparse.bufferTokens)}）</b>：SRAM 驻留=${fmtMB(res.sparse.kvResidentPerReq)}/请求，全量 ${fmtMB(res.sparse.kvFullPerReq)}/请求 下沉 DDR；每步重载 ${fmtMB(res.sparse.kvReloadBytes)}×B（暴露 ${(res.sparse.kvReloadUs/1000).toFixed(2)}ms，掩盖率口径）——<b>长序列（seq>buffer）下密度倍数 ${res.sparse.density.toFixed(1)}× 才兑现</b>；短序列（seq≤buffer）驻留=全驻、buffer 调大不改变占用（只放大重载量），对照 docs：V4.1 短序列 sparse 无收益。`;
     }
-    cn += `<br><b>实例实际并发上限 = min(A池KV并发, F池token容量) = ${fmtN(Math.min(res.sparse.mode==="sparse"?res.cap.maxBSparse:res.cap.maxBFull, res.cap.maxTokensPerCard))}</b>——配置 B 超出时 TPOT 按此钳制（实际 B=${fmtN(res.B)}）。全驻单卡可容纳序列长度 ${fmtN(res.cap.maxSeqFull)} tokens（@B=${fmtN(res.B)}）。`;
+    cn += `<br><b>B_ffn = 激活空间并行 token 容量 = ${fmtN(res.fnnB||0)}/卡</b>——FFN 的激活空间与 TPOT 均按此值计（非配置 batch=${fmtN(res.B)}）；A 实例实际 B = min(配置 B, A池并发上限) = ${fmtN(res.B)}。`;
     cn += `<br>F池权重与上下文长度/并发无关（AFD"驻留集与上下文解耦"）——规模由模型结构唯一决定（最小 ${fmtN(res.cap.minF)} 卡）；每卡剩余 ${fmtMB(Math.max(0,capB*0.95-res.cap.staticF))} 激活空间 → 并行 token 容量 ${fmtN(res.cap.maxTokensPerCard)}/卡（${fmtN(res.cap.maxTokensTotal)}/F池）。`;
     $("cap_note").innerHTML = cn;
   } else {
